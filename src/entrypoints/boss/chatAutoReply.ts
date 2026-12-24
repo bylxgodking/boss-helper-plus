@@ -21,15 +21,15 @@ import {
 } from './requests'
 import type { BossGeekFriend } from './requests'
 
-const PROCESSED_MIDS_KEY = 'local:ai-reply-mids'
+const PROCESSED_MIDS_KEY = 'local:ai-reply-mids-v2'
 const RUNNING_KEY = 'local:auto-reply-running'
 const PENDING_KEY = 'local:auto-reply-pending'
-const MAX_PROCESSED_MIDS = 800
+const MAX_PROCESSED_MIDS = 1200
 const MAX_PENDING = 300
 const TURN_MERGE_MS = 2500 // 同一 HR 连续消息合并窗口
 const MAX_REPLIES_PER_TURN = 3 // 单次最多回复条数
 const MAX_MSGS_PER_TURN = 8 // 单次带入 AI 的最大消息数
-const MAX_SCAN_CONVERSATIONS = 60 // 单次扫描最多会话数
+const MAX_SCAN_CONVERSATIONS = 60 // 每批处理的会话数
 const DUP_WINDOW_MS = 10 * 60 * 1000 // 相同 HR 消息重复跳过窗口
 const MAX_HISTORY = 20 // 每会话保留的最近对话轮数
 const ATTACHED_FLAG = '__bhAutoReplyAttached'
@@ -144,6 +144,19 @@ function isRejectionMessage(text: string): boolean {
   return false
 }
 
+/** 判断是否 HR 侧的 AI / 自动回复 / 机器人消息（这类不需要我们回复） */
+function isHrAutoMessage(text: string): boolean {
+  const t = text.trim()
+  if (!t) return false
+  if (/(AI助手|AI招聘|智能助手|智能招聘|自动回复|机器人|系统自动|自动生成)/i.test(t)) return true
+  if (/(我是|这里是|这边是).{0,12}(AI|智能体|机器人|助手)/i.test(t)) return true
+  if (/(当前|正在).{0,6}(忙|不在)|稍后回复|稍后联系|尽快回复|看到.{0,6}(回复|联系)/.test(t))
+    return true
+  if (/感谢您?的?(投递|关注|简历).{0,20}(合适|联系|回复)/.test(t)) return true
+  if (/祝您?.*(找到|收获).*(合适|满意|机会)/.test(t)) return true
+  return false
+}
+
 /** 归一化文本用于重复内容判定 */
 function normalizeMsgText(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
@@ -220,6 +233,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const historyByUid = new Map<number, ConvTurn[]>() // 每个 HR 的最近对话上下文
   const lastRepliedByUid = new Map<number, { text: string; at: number }>() // 已回复内容，避免重复回
   let processing: Promise<void> = Promise.resolve()
+  let scanning = false
   let init: Promise<void>
 
   function appendHistory(uid: number, role: ConvTurn['role'], text: string) {
@@ -351,7 +365,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   }
 
   /** 处理同一 HR 的一次对话（多条连续消息合并为一次回复决策） */
-  async function handleTurn(uid: number, rawMsgs: IncomingMsg[]) {
+  async function handleTurn(uid: number, rawMsgs: IncomingMsg[]): Promise<boolean> {
     const conf = ctx.conf.formData
     const selfUid = getSelfUid(geek)
     // 硬过滤：任何情况下都不回复自己发的消息
@@ -363,7 +377,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         droppedMids: rawMsgs.filter((m) => m.fromUid === selfUid).map((m) => m.mid),
       })
     }
-    if (!msgs.length) return
+    if (!msgs.length) return true
     const friend = await getFriend(uid)
     const securityId = msgs.find((m) => m.securityId)?.securityId || friend?.securityId || ''
     pushAutoReplyLog('info', 'received', `合并处理 ${msgs.length} 条消息 (uid=${uid})`, {
@@ -417,8 +431,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pushAutoReplyLog('info', 'skip', '自动回复未启用（请在配置中开启 AI 自动回复）', {
           uid,
         })
+        return false
       }
-      return
+      return true
     }
     const mids = msgs.map((m) => m.mid)
     const hrMessage = plainMsgs
@@ -435,7 +450,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         mids,
         text: hrMessage,
       })
-      return
+      return true
     }
     // 重复内容：相同 HR 在窗口内重复发同样的话，不再重复回复
     const lastReplied = lastRepliedByUid.get(uid)
@@ -451,7 +466,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         text: hrMessage,
         lastRepliedAt: new Date(lastReplied.at).toLocaleTimeString(),
       })
-      return
+      return true
     }
 
     let apiError: unknown
@@ -483,7 +498,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         uid,
         model: conf.aiReply.model,
       })
-      return
+      return false
     }
 
     const priorHistory = formatHistory(uid)
@@ -593,7 +608,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         reason,
         raw: aiRaw,
       })
-      return
+      return true
     }
     if (!replies.length) {
       replies = [fallback]
@@ -647,7 +662,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
     if (sent > 0) {
       lastRepliedByUid.set(uid, { text: normalizedHr, at: Date.now() })
+      return true
     }
+    return false
   }
 
   /** 将一次对话加入串行处理链；若已停止则放回积压队列 */
@@ -663,11 +680,17 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           refreshAutoReplyToolbar()
           return
         }
-        await markProcessed(msgs.map((m) => m.mid))
+        let handled = false
         try {
-          await handleTurn(uid, msgs)
+          handled = await handleTurn(uid, msgs)
         } catch (e) {
           pushAutoReplyLog('error', 'error', '对话任务异常', { uid, error: String(e) })
+        }
+        if (handled) {
+          await markProcessed(msgs.map((m) => m.mid))
+        } else {
+          // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
+          msgs.forEach((m) => seenMids.delete(m.mid))
         }
       })
       .catch((e) => {
@@ -734,9 +757,24 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     for (const [uid, msgs] of byUid) scheduleTurn(uid, msgs)
   }
 
-  /** 只扫描有未读的会话，每个会话把未读 HR 消息合并为一次对话 */
+  /** 扫描会话：最后一条是 HR 发的（且不是 HR 的 AI/自动回复）或未读 -> 合并为一次对话回复 */
   async function scanBacklog(): Promise<number> {
+    if (scanning) return 0
+    scanning = true
+    try {
+      return await scanBacklogInner()
+    } finally {
+      scanning = false
+    }
+  }
+
+  async function scanBacklogInner(): Promise<number> {
     const selfUid = getSelfUid(geek)
+    const conf = ctx.conf.formData
+    if (!conf.aiReply.enable && !conf.resume.enable) {
+      pushAutoReplyLog('warn', 'batch', '自动回复与自动发简历均未启用，跳过扫描')
+      return 0
+    }
     let friendIds: number[]
     try {
       friendIds = await getGeekChatFriendIds()
@@ -754,15 +792,33 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pushAutoReplyLog('warn', 'batch', '批量获取联系人信息失败', { error: String(e) })
       }
     }
-    // 收件箱接口（POST page=1）返回带未读数的真实会话列表
-    let inboxList: any[] = []
+    // 收件箱接口（POST page）返回带未读数的会话列表，分页拉取
+    const inboxList: any[] = []
     const inboxByKey = new Map<string, any>()
+    const seenInboxKeys = new Set<string>()
     try {
-      inboxList = await getGeekChatInbox(1)
-      for (const it of inboxList) {
-        if (it?.encryptBossId) inboxByKey.set(String(it.encryptBossId), it)
-        if (it?.uid != null) inboxByKey.set(`uid:${it.uid}`, it)
-        if (it?.friendId != null) inboxByKey.set(`uid:${it.friendId}`, it)
+      for (let page = 1; page <= 10 && running.value; page++) {
+        const list = await getGeekChatInbox(page)
+        if (!Array.isArray(list) || !list.length) break
+        let newCount = 0
+        for (const it of list) {
+          const key = it?.encryptBossId
+            ? String(it.encryptBossId)
+            : it?.uid != null
+              ? `uid:${it.uid}`
+              : it?.friendId != null
+                ? `uid:${it.friendId}`
+                : ''
+          if (key && !seenInboxKeys.has(key)) {
+            seenInboxKeys.add(key)
+            inboxList.push(it)
+            newCount++
+          }
+          if (it?.encryptBossId) inboxByKey.set(String(it.encryptBossId), it)
+          if (it?.uid != null) inboxByKey.set(`uid:${it.uid}`, it)
+          if (it?.friendId != null) inboxByKey.set(`uid:${it.friendId}`, it)
+        }
+        if (newCount === 0 || list.length < 100) break
       }
     } catch (e) {
       pushAutoReplyLog('warn', 'batch', '获取聊天收件箱失败', { error: String(e) })
@@ -785,13 +841,12 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       if (inboxUnreadNames.size > 0 && inboxUnreadNames.has(f.name)) return true
       return domUnreadNames.size > 0 && domUnreadNames.has(f.name)
     })
-    const capped = targets.slice(0, MAX_SCAN_CONVERSATIONS)
     pushAutoReplyLog(
       'info',
       'batch',
-      `开始扫描未读会话，共 ${capped.length} 个（总会话 ${allFriends.length}，收件箱第1页 ${inboxList.length} 条，DOM未读 ${domUnreadNames.size}）`,
+      `开始扫描待回复会话，共 ${targets.length} 个，每批 ${MAX_SCAN_CONVERSATIONS} 个分批处理（总会话 ${allFriends.length}，收件箱 ${inboxList.length} 条，DOM未读 ${domUnreadNames.size}）`,
     )
-    if (!capped.length) {
+    if (!targets.length) {
       pushAutoReplyLog('info', 'batch', '未找到待回复会话，字段诊断如下', {
         selfUid,
         sampleFriends: allFriends.slice(0, 3).map((f) => ({
@@ -817,46 +872,100 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
     let turns = 0
     let msgCount = 0
-    for (const friend of capped) {
-      if (!running.value) break
-      const uid = Number(friend.uid)
-      if (!uid || !friend.encryptBossId) continue
-      try {
-        const history = await getChatHistory(friend.encryptBossId, 30)
-        seedHistoryFromRaw(uid, history, selfUid)
-        // historyMsg 的 received===false 表示我方发送；结合 uid 找我方最大 mid
-        let lastSelfMid = 0
-        for (const m of history) {
-          const fromUid = Number(m?.from?.uid ?? 0)
-          if (m?.received === false || (selfUid && fromUid === selfUid)) {
-            lastSelfMid = Math.max(lastSelfMid, Number(m?.mid ?? 0))
-          }
-        }
-        const unreplied = history
-          .filter((m) => Number(m?.mid ?? 0) > lastSelfMid)
-          .filter((m) => m?.received !== false)
-          .sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
-          .slice(-MAX_MSGS_PER_TURN)
-          .map(toIncomingMsg)
-          .filter((m): m is IncomingMsg => m !== null)
-          .filter((m) => m.fromUid !== selfUid && (isPlainText(m) || isResumeRequest(m)))
-          .filter((m) => !processed.has(m.mid) && !seenMids.has(m.mid))
-        if (!unreplied.length) continue
-        unreplied.forEach((m) => {
-          m.securityId = m.securityId || friend.securityId || ''
-          seenMids.add(m.mid)
-        })
-        scheduleTurn(uid, unreplied)
-        turns++
-        msgCount += unreplied.length
-      } catch (e) {
-        pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
+    let lastSelfCount = 0
+    let hrAutoCount = 0
+    let rejectCount = 0
+    let noUnreplied = 0
+    const hrAutoSamples: string[] = []
+    const totalBatches = Math.ceil(targets.length / MAX_SCAN_CONVERSATIONS)
+    for (
+      let offset = 0;
+      offset < targets.length && running.value;
+      offset += MAX_SCAN_CONVERSATIONS
+    ) {
+      const batch = targets.slice(offset, offset + MAX_SCAN_CONVERSATIONS)
+      const batchNo = Math.floor(offset / MAX_SCAN_CONVERSATIONS) + 1
+      if (totalBatches > 1) {
+        pushAutoReplyLog(
+          'info',
+          'batch',
+          `处理第 ${batchNo}/${totalBatches} 批（${batch.length} 个会话）`,
+        )
       }
+      for (const friend of batch) {
+        if (!running.value) break
+        const uid = Number(friend.uid)
+        if (!uid || !friend.encryptBossId) continue
+        try {
+          const history = await getChatHistory(friend.encryptBossId, 30)
+          const sorted = [...history].sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
+          seedHistoryFromRaw(uid, sorted, selfUid)
+          // 只处理「最后一条消息是对方（HR）发的」
+          const meaningful = sorted.filter((m) => Number(m?.type ?? 0) !== 4)
+          const last = meaningful[meaningful.length - 1]
+          if (!last) {
+            noUnreplied++
+            continue
+          }
+          const lastFromUid = Number(last?.from?.uid ?? 0)
+          const lastIsSelf = last?.received === false || (selfUid > 0 && lastFromUid === selfUid)
+          if (lastIsSelf) {
+            lastSelfCount++
+            continue
+          }
+          const lastMsg = toIncomingMsg(last)
+          if (lastMsg && isHrAutoMessage(lastMsg.text)) {
+            hrAutoCount++
+            if (hrAutoSamples.length < 3) hrAutoSamples.push(lastMsg.text.slice(0, 80))
+            continue
+          }
+          if (lastMsg && isRejectionMessage(lastMsg.text)) {
+            rejectCount++
+            continue
+          }
+          // historyMsg 的 received===false 表示我方发送；结合 uid 找我方最大 mid
+          let lastSelfMid = 0
+          for (const m of sorted) {
+            const fromUid = Number(m?.from?.uid ?? 0)
+            if (m?.received === false || (selfUid && fromUid === selfUid)) {
+              lastSelfMid = Math.max(lastSelfMid, Number(m?.mid ?? 0))
+            }
+          }
+          const unreplied = sorted
+            .filter((m) => Number(m?.mid ?? 0) > lastSelfMid)
+            .filter((m) => m?.received !== false)
+            .map(toIncomingMsg)
+            .filter((m): m is IncomingMsg => m !== null)
+            .filter((m) => m.fromUid !== selfUid && (isPlainText(m) || isResumeRequest(m)))
+            .filter((m) => !processed.has(m.mid) && !seenMids.has(m.mid))
+            .slice(-MAX_MSGS_PER_TURN)
+          if (!unreplied.length) {
+            noUnreplied++
+            continue
+          }
+          unreplied.forEach((m) => {
+            m.securityId = m.securityId || friend.securityId || ''
+            seenMids.add(m.mid)
+          })
+          scheduleTurn(uid, unreplied)
+          turns++
+          msgCount += unreplied.length
+        } catch (e) {
+          pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
+        }
+      }
+      // 等本批回复处理完再处理下一批
+      if (running.value) await processing
+    }
+    if (hrAutoCount > 0) {
+      pushAutoReplyLog('info', 'batch', `已跳过 HR 侧 AI/自动回复会话 ${hrAutoCount} 个`, {
+        samples: hrAutoSamples,
+      })
     }
     pushAutoReplyLog(
       'info',
       'batch',
-      `未读扫描完成，${turns} 个会话合并为 ${turns} 次回复（涉及 ${msgCount} 条消息）`,
+      `未读扫描完成：目标 ${targets.length} 个，末条为我方 ${lastSelfCount}，HR-AI/自动 ${hrAutoCount}，拒绝 ${rejectCount}，无新消息 ${noUnreplied}，合并为 ${turns} 次回复（涉及 ${msgCount} 条消息）`,
     )
     refreshAutoReplyToolbar()
     return turns
