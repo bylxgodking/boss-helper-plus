@@ -371,6 +371,9 @@ export interface BossGeekFriend {
   brandName: string
   title: string
   name: string
+  unreadCount?: number
+  unreadMsgCount?: number
+  lastMessageInfo?: { text?: string; message?: string; fromId?: number | string; unread?: boolean }
 }
 
 /** 按 bossId 查询会话所需的 securityId / encryptBossId 及岗位信息 */
