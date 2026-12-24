@@ -288,6 +288,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let mqttDisconnectCount = 0
   let mqttDisconnectWindowStart = 0
   const dupSkipLogged = new Set<string>()
+  let activeTask: { uid: number; msgs: IncomingMsg[]; startedAt: number } | null = null
+  const turnBufferedAt = new Map<number, number>()
 
   function todayKey() {
     const d = new Date()
@@ -567,11 +569,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       seenMids.clear()
       list.forEach((m) => seenMids.add(m))
     }
-    try {
-      await counter.storageSet(PROCESSED_MIDS_KEY, [...processed])
-    } catch (e) {
+    // 持久化不阻塞回复队列：即使存储接口偶发挂起，也不影响后续消息处理
+    void counter.storageSet(PROCESSED_MIDS_KEY, [...processed]).catch((e) => {
       pushAutoReplyLog('warn', 'skip', '保存已处理消息失败', e)
-    }
+    })
   }
 
   async function savePending() {
@@ -1018,28 +1019,34 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   /** 将一次对话加入串行处理链；若已停止则放回积压队列 */
   function scheduleTurn(uid: number, msgs: IncomingMsg[]) {
+    const task = { uid, msgs, startedAt: Date.now() }
     processing = processing
       .then(async () => {
-        if (!running.value) {
-          msgs.forEach((m) => {
-            pending.value.push(m)
-            seenMids.add(m.mid)
-          })
-          void savePending()
-          refreshAutoReplyToolbar()
-          return
-        }
-        let handled = false
+        activeTask = task
         try {
-          handled = await handleTurn(uid, msgs)
-        } catch (e) {
-          pushAutoReplyLog('error', 'error', '对话任务异常', { uid, error: String(e) })
-        }
-        if (handled) {
-          await markProcessed(msgs.map((m) => m.mid))
-        } else {
-          // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
-          msgs.forEach((m) => seenMids.delete(m.mid))
+          if (!running.value) {
+            msgs.forEach((m) => {
+              pending.value.push(m)
+              seenMids.add(m.mid)
+            })
+            void savePending()
+            refreshAutoReplyToolbar()
+            return
+          }
+          let handled = false
+          try {
+            handled = await handleTurn(uid, msgs)
+          } catch (e) {
+            pushAutoReplyLog('error', 'error', '对话任务异常', { uid, error: String(e) })
+          }
+          if (handled) {
+            await markProcessed(msgs.map((m) => m.mid))
+          } else {
+            // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
+            msgs.forEach((m) => seenMids.delete(m.mid))
+          }
+        } finally {
+          if (activeTask === task) activeTask = null
         }
       })
       .catch((e) => {
@@ -1050,6 +1057,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   /** 滚动合并窗口到期：把同一 HR 的连续消息作为一次对话处理 */
   function flushTurn(uid: number) {
     turnTimers.delete(uid)
+    turnBufferedAt.delete(uid)
     const msgs = turnBuffers.get(uid)
     turnBuffers.delete(uid)
     if (!msgs?.length) return
@@ -1089,6 +1097,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const list = turnBuffers.get(msg.fromUid) ?? []
     list.push(msg)
     turnBuffers.set(msg.fromUid, list)
+    turnBufferedAt.set(msg.fromUid, Date.now())
     const timer = turnTimers.get(msg.fromUid)
     if (timer) clearTimeout(timer)
     turnTimers.set(
@@ -1345,6 +1354,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       pending.value.push(...msgs)
     }
     turnBuffers.clear()
+    turnBufferedAt.clear()
     void savePending()
   }
 
@@ -1408,6 +1418,28 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   setInterval(() => {
     void refreshReplyStats()
   }, STATS_REFRESH_MS)
+
+  // 队列看门狗：兜底合并定时器被后台节流/markProcessed 等挂起导致「只收到不回」
+  setInterval(() => {
+    const now = Date.now()
+    for (const [uid, at] of [...turnBufferedAt]) {
+      if (now - at > 8000) {
+        const timer = turnTimers.get(uid)
+        if (timer) clearTimeout(timer)
+        flushTurn(uid)
+      }
+    }
+    if (activeTask && now - activeTask.startedAt > 90_000) {
+      const stuck = activeTask
+      activeTask = null
+      processing = Promise.resolve()
+      stuck.msgs.forEach((m) => seenMids.delete(m.mid))
+      pushAutoReplyLog('error', 'error', '处理队列卡住超过90秒，已重置队列', {
+        uid: stuck.uid,
+        mids: stuck.msgs.map((m) => m.mid),
+      })
+    }
+  }, 5000)
 
   // 定时补扫未读，覆盖 MQTT 离线/多端产生的未读消息（按 mid 幂等，不会重复回复）
   setInterval(() => {
