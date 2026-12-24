@@ -78,13 +78,14 @@ function formatTime(date = new Date()): string {
 
 function stringifyDetail(detail?: unknown): string | undefined {
   if (detail == null) return undefined
-  if (typeof detail === 'string') return detail.slice(0, 1200)
+  const MAX_DETAIL = 4000
+  if (typeof detail === 'string') return detail.slice(0, MAX_DETAIL)
   try {
     const text = JSON.stringify(detail, (_k, v) =>
       typeof v === 'bigint' ? `${v}n` : typeof v === 'function' ? '[Function]' : v,
     )
     if (!text) return undefined
-    return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+    return text.length > MAX_DETAIL ? `${text.slice(0, MAX_DETAIL)}…` : text
   } catch {
     return Object.prototype.toString.call(detail)
   }
