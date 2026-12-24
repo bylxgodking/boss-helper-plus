@@ -251,14 +251,20 @@ export const useConf = () => {
     exportJson(data, '打招呼配置')
   }
 
-  async function confImport() {
-    let jsonData = await importJson<Partial<FormData>>()
-    jsonData = (await formDataHandler(jsonData)) ?? jsonData
+  async function confImportData(raw: Partial<FormData>, options?: { silent?: boolean }) {
+    let jsonData = (await formDataHandler(raw)) ?? raw
     deepmerge(formData, jsonData, { clone: false })
-    toast.add({
-      title: '导入成功, 切记要手动保存哦',
-      color: 'success',
-    })
+    if (!options?.silent) {
+      toast.add({
+        title: '导入成功, 切记要手动保存哦',
+        color: 'success',
+      })
+    }
+  }
+
+  async function confImport() {
+    const jsonData = await importJson<Partial<FormData>>()
+    await confImportData(jsonData)
   }
 
   function confRecommend() {
@@ -339,6 +345,7 @@ export const useConf = () => {
     confReload,
     confExport,
     confImport,
+    confImportData,
     confDelete,
     confRecommend,
     formDataKey,

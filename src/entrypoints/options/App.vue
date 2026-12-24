@@ -7,9 +7,9 @@ import { useConf } from '@/composables/conf'
 import { useConfigSections } from '@/composables/conf/sections'
 import { HelperKey } from '@/composables/useHelper'
 import type { HelperContext } from '@/composables/useHelper'
-import { useModel, ChatModel } from '@/composables/useModel'
+import { useModel, ChatModel, migrateModelConfig } from '@/composables/useModel'
 import { counter } from '@/message'
-import { exportJson } from '@/utils/jsonImportExport'
+import { exportJson, importJson } from '@/utils/jsonImportExport'
 
 import AIPage from './pages/AIPage.vue'
 import CachePage from './pages/CachePage.vue'
@@ -124,8 +124,38 @@ async function initialize() {
   markClean()
 }
 
+function exportConfig() {
+  exportJson(
+    {
+      type: 'boss-helper-config',
+      formatVersion: 1,
+      formData: JSON.parse(snapshot()),
+      models: JSON.parse(modelSnapshot()),
+    },
+    'BossHelper配置',
+  )
+}
+
 async function importConfig() {
-  await conf.confImport()
+  const raw = await importJson<any>()
+  // 兼容三种格式：新版 { formData, models }、旧版纯 formData、单独的 Ai模型配置 数组
+  if (Array.isArray(raw)) {
+    model.modelData.value = raw.map((m) => migrateModelConfig(m))
+    toast.add({ title: '导入成功, 切记要手动保存哦', color: 'success' })
+    revision.value++
+    return
+  }
+  const isCombined =
+    raw && typeof raw === 'object' && raw.formData && typeof raw.formData === 'object'
+  const formPart = isCombined ? raw.formData : raw
+  const modelsPart = isCombined ? (raw.models ?? raw.aiModels ?? raw.modelData) : undefined
+  if (formPart && typeof formPart === 'object') {
+    await conf.confImportData(formPart as Record<string, any>, { silent: true })
+  }
+  if (Array.isArray(modelsPart)) {
+    model.modelData.value = modelsPart.map((m) => migrateModelConfig(m))
+  }
+  toast.add({ title: '导入成功, 切记要手动保存哦', color: 'success' })
   // 配置导入会原地修改 formData，但 AI 提示词/模型表单等组件在 setup 时一次性快照了本地 ref，
   // 必须重建这些组件，否则界面仍显示导入前的旧值。
   revision.value++
@@ -302,7 +332,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
               variant="outline"
               block
               :disabled="!ready || busy"
-              @click="exportJson(JSON.parse(snapshot()), 'BossHelper配置')"
+              @click="exportConfig"
             />
           </div>
         </aside>
