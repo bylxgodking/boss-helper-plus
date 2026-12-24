@@ -373,7 +373,52 @@ export interface BossGeekFriend {
   name: string
   unreadCount?: number
   unreadMsgCount?: number
-  lastMessageInfo?: { text?: string; message?: string; fromId?: number | string; unread?: boolean }
+  lastFromId?: number | string
+  lastMessageInfo?: {
+    text?: string
+    message?: string
+    fromId?: number | string
+    fromUid?: number | string
+    from?: number | string
+    unread?: boolean
+  }
+}
+
+export interface BossChatInboxItem {
+  uid?: number | string
+  friendId?: number | string
+  encryptBossId?: string
+  encryptUid?: string
+  name?: string
+  brandName?: string
+  title?: string
+  lastMsg?: string
+  lastMsgText?: string
+  lastContent?: string
+  lastTime?: string
+  unreadCount?: number
+  unreadMsgCount?: number
+}
+
+/** 获取聊天收件箱（带未读数的会话列表，按最近活跃排序） */
+export async function getGeekChatInbox(page = 1): Promise<BossChatInboxItem[]> {
+  const res: {
+    code: number
+    message?: string
+    zpData?: { result?: BossChatInboxItem[]; friendList?: BossChatInboxItem[] }
+  } = await fetch('https://www.zhipin.com/wapi/zprelation/friend/getGeekFriendList.json', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'x-requested-with': 'XMLHttpRequest',
+    },
+    body: `page=${page}`,
+    signal: AbortSignal.timeout(10_000),
+  }).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`获取聊天收件箱失败:${res.message ?? res.code}`)
+  const list = res.zpData?.result ?? res.zpData?.friendList ?? []
+  return Array.isArray(list) ? list : []
 }
 
 /** 按 bossId 查询会话所需的 securityId / encryptBossId 及岗位信息 */

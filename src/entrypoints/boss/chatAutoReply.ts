@@ -16,6 +16,7 @@ import {
   acceptResumeRequest,
   getChatHistory,
   getGeekChatFriendIds,
+  getGeekChatInbox,
   getGeekFriendList,
 } from './requests'
 import type { BossGeekFriend } from './requests'
@@ -146,6 +147,43 @@ function isRejectionMessage(text: string): boolean {
 /** 归一化文本用于重复内容判定 */
 function normalizeMsgText(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
+}
+
+/** 会话是否「还在等我们回复」：有未读，或最后一条消息来自 HR */
+function isWaitingConversation(friend: BossGeekFriend, inbox?: any): boolean {
+  const unread =
+    Number(friend.unreadCount ?? 0) > 0 ||
+    Number(friend.unreadMsgCount ?? 0) > 0 ||
+    !!friend.lastMessageInfo?.unread ||
+    (inbox != null && Number(inbox.unreadMsgCount ?? inbox.unreadCount ?? 0) > 0)
+  if (unread) return true
+  const lm = friend.lastMessageInfo
+  const fromCandidates = [
+    lm?.fromId,
+    lm?.fromUid,
+    lm?.from,
+    (friend as any).lastFromId,
+    inbox?.lastFromId,
+    inbox?.fromId,
+  ]
+  const uid = Number(friend.uid)
+  for (const candidate of fromCandidates) {
+    const from = Number(candidate ?? 0)
+    if (from > 0 && uid > 0 && from === uid) return true
+  }
+  return false
+}
+
+/** 从聊天页 DOM 抓可见会话的未读名称（虚拟滚动仅覆盖可见区，用于补充） */
+function collectPageUnreadNames(): Set<string> {
+  const names = new Set<string>()
+  document.querySelectorAll('.user-list .friend-content').forEach((el) => {
+    const badge = el.querySelector('.notice-badge')
+    if (!badge || !(badge.textContent || '').trim()) return
+    const name = el.querySelector('.name-text')?.textContent?.trim()
+    if (name) names.add(name)
+  })
+  return names
 }
 
 /** 提取 AI SDK 底层错误的关键信息（HTTP 状态、响应体、原因），便于定位真实失败原因 */
@@ -716,26 +754,66 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pushAutoReplyLog('warn', 'batch', '批量获取联系人信息失败', { error: String(e) })
       }
     }
-    const hasUnreadField = allFriends.some(
-      (f) =>
-        f.unreadCount !== undefined ||
-        f.unreadMsgCount !== undefined ||
-        f.lastMessageInfo?.unread !== undefined,
-    )
-    const targets = hasUnreadField
-      ? allFriends.filter(
-          (f) =>
-            Number(f.unreadCount ?? 0) > 0 ||
-            Number(f.unreadMsgCount ?? 0) > 0 ||
-            !!f.lastMessageInfo?.unread,
+    // 收件箱接口（POST page=1）返回带未读数的真实会话列表
+    let inboxList: any[] = []
+    const inboxByKey = new Map<string, any>()
+    try {
+      inboxList = await getGeekChatInbox(1)
+      for (const it of inboxList) {
+        if (it?.encryptBossId) inboxByKey.set(String(it.encryptBossId), it)
+        if (it?.uid != null) inboxByKey.set(`uid:${it.uid}`, it)
+        if (it?.friendId != null) inboxByKey.set(`uid:${it.friendId}`, it)
+      }
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '获取聊天收件箱失败', { error: String(e) })
+    }
+    const inboxUnreadNames = new Set(
+      inboxList
+        .filter(
+          (it) =>
+            Number(it?.unreadMsgCount ?? it?.unreadCount ?? 0) > 0 &&
+            typeof it?.name === 'string' &&
+            it.name.trim(),
         )
-      : allFriends.slice(0, 20)
+        .map((it) => String(it.name).trim()),
+    )
+    const domUnreadNames = collectPageUnreadNames()
+    const inboxOf = (f: BossGeekFriend) =>
+      inboxByKey.get(String(f.encryptBossId || '')) ?? inboxByKey.get(`uid:${f.uid}`) ?? undefined
+    const targets = allFriends.filter((f) => {
+      if (isWaitingConversation(f, inboxOf(f))) return true
+      if (inboxUnreadNames.size > 0 && inboxUnreadNames.has(f.name)) return true
+      return domUnreadNames.size > 0 && domUnreadNames.has(f.name)
+    })
     const capped = targets.slice(0, MAX_SCAN_CONVERSATIONS)
     pushAutoReplyLog(
       'info',
       'batch',
-      `开始扫描未读会话，共 ${capped.length} 个（总会话 ${allFriends.length}）`,
+      `开始扫描未读会话，共 ${capped.length} 个（总会话 ${allFriends.length}，收件箱第1页 ${inboxList.length} 条，DOM未读 ${domUnreadNames.size}）`,
     )
+    if (!capped.length) {
+      pushAutoReplyLog('info', 'batch', '未找到待回复会话，字段诊断如下', {
+        selfUid,
+        sampleFriends: allFriends.slice(0, 3).map((f) => ({
+          uid: f.uid,
+          name: f.name,
+          unreadCount: f.unreadCount,
+          unreadMsgCount: f.unreadMsgCount,
+          lastFromId: f.lastFromId,
+          lastMessageInfo: f.lastMessageInfo,
+        })),
+        sampleInbox: inboxList.slice(0, 3).map((it) => ({
+          uid: it?.uid,
+          friendId: it?.friendId,
+          encryptBossId: it?.encryptBossId,
+          name: it?.name,
+          unreadCount: it?.unreadCount,
+          unreadMsgCount: it?.unreadMsgCount,
+          lastMsg: it?.lastMsg ?? it?.lastMsgText ?? it?.lastContent,
+        })),
+        domUnreadNames: [...domUnreadNames].slice(0, 5),
+      })
+    }
 
     let turns = 0
     let msgCount = 0
