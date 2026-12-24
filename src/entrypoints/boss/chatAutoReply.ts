@@ -275,6 +275,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const jobInfoByUid = new Map<number, ChatJobInfo>() // 会话对应的真实招聘岗位信息（来自岗位卡片/BossData/JD接口）
   const jobDetailTried = new Set<number>()
   const bossDataTried = new Set<number>()
+  const jobInfoAttempted = new Set<number>()
   const lastRepliedByUid = new Map<number, { text: string; at: number }>() // 已回复内容，避免重复回
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
@@ -342,30 +343,25 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   /** 刷新顶部统计：剩余未回（未读消息数）与今日已回 */
   async function refreshReplyStats() {
-    if (statsRefreshing) return
+    if (statsRefreshing || scanning) return
     statsRefreshing = true
     try {
       let remaining = 0
       const seen = new Set<string>()
       try {
-        for (let page = 1; page <= 10; page++) {
-          const list = await getGeekChatInbox(page)
-          if (!Array.isArray(list) || !list.length) break
-          let newCount = 0
-          for (const it of list) {
-            const key = it?.encryptBossId
-              ? String(it.encryptBossId)
-              : it?.uid != null
-                ? `uid:${it.uid}`
-                : it?.friendId != null
-                  ? `uid:${it.friendId}`
-                  : ''
-            if (!key || seen.has(key)) continue
-            seen.add(key)
-            newCount++
-            remaining += Number(it?.unreadMsgCount ?? it?.unreadCount ?? 0) || 0
-          }
-          if (newCount === 0 || list.length < 100) break
+        // 只拉收件箱第 1 页，降低 60 秒轮询对 BOSS 接口的压力，避免触发风控/断连
+        const list = await getGeekChatInbox(1)
+        for (const it of list ?? []) {
+          const key = it?.encryptBossId
+            ? String(it.encryptBossId)
+            : it?.uid != null
+              ? `uid:${it.uid}`
+              : it?.friendId != null
+                ? `uid:${it.friendId}`
+                : ''
+          if (!key || seen.has(key)) continue
+          seen.add(key)
+          remaining += Number(it?.unreadMsgCount ?? it?.unreadCount ?? 0) || 0
         }
       } catch {
         // 收件箱失败时用聊天页 DOM 未读徽标兜底
@@ -412,6 +408,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     friend?: BossGeekFriend,
   ): Promise<ChatJobInfo | undefined> {
     let cached = jobInfoByUid.get(uid)
+    // 同一会话只做一次补全尝试，避免每条消息都重复打 history/detail 接口
+    if (jobInfoAttempted.has(uid)) return cached
+    jobInfoAttempted.add(uid)
 
     // 1) 从聊天历史岗位卡片读取 title/salary/lid/JD 摘要（body.jobDesc）
     if (friend?.encryptBossId && (!cached || !cached.title || !cached.lid)) {
@@ -1011,7 +1010,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     if (sent > 0) {
       lastRepliedByUid.set(uid, { text: normalizedHr, at: Date.now() })
       // 拟人间隔，避免短时间高频发送触发平台限流/断连
-      await delay(800 + Math.floor(Math.random() * 800))
+      await delay(1200 + Math.floor(Math.random() * 1200))
       return true
     }
     return false
@@ -1235,6 +1234,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     let rejectCount = 0
     let noUnreplied = 0
     const hrAutoSamples: string[] = []
+    let scannedRequests = 0
     const totalBatches = Math.ceil(targets.length / MAX_SCAN_CONVERSATIONS)
     for (
       let offset = 0;
@@ -1255,6 +1255,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         const uid = Number(friend.uid)
         if (!uid || !friend.encryptBossId) continue
         try {
+          // 请求间加一点间隔，避免短时间大量 history 请求触发平台风控
+          if (scannedRequests++ > 0) await delay(250)
           const history = await getChatHistory(friend.encryptBossId, 30)
           const sorted = [...history].sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
           seedHistoryFromRaw(uid, sorted, selfUid)
@@ -1318,6 +1320,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       }
       // 等本批回复处理完再处理下一批
       if (running.value) await processing
+      if (running.value && offset + MAX_SCAN_CONVERSATIONS < targets.length) await delay(2000)
     }
     if (hrAutoCount > 0) {
       pushAutoReplyLog('info', 'batch', `已跳过 HR 侧 AI/自动回复会话 ${hrAutoCount} 个`, {
