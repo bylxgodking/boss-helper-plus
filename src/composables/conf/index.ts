@@ -136,6 +136,43 @@ const FROM_VERSION: [string, (from: Partial<FormData>) => Partial<FormData>][] =
       return from
     },
   ],
+  [
+    '20261224',
+    (from) => {
+      // 修复被招呼语提示词污染/仍是旧版默认的 aiReply、aiFiltering 提示词
+      const promptText = (prompt: unknown) =>
+        Array.isArray(prompt)
+          ? prompt.map((m: any) => (typeof m?.content === 'string' ? m.content : '')).join('\n')
+          : ''
+      const isGreetingLike = (text: string) =>
+        /##\s*outputformat|招呼语字符串|求职小能手/.test(text)
+      const replyText = promptText(from.aiReply?.prompt)
+      const replyOldDefault =
+        /interface aiReplyResult|直接输出要发送给 HR 的回复正文/.test(replyText) &&
+        !replyText.includes('replies')
+      if (
+        !replyText ||
+        isGreetingLike(replyText) ||
+        replyOldDefault ||
+        !replyText.includes('aiReply.hrMessage')
+      ) {
+        from.aiReply = {
+          ...defaultFormData.aiReply,
+          ...from.aiReply,
+          prompt: jsonClone(defaultFormData.aiReply.prompt),
+        }
+      }
+      const filterText = promptText(from.aiFiltering?.prompt)
+      if (!filterText || isGreetingLike(filterText) || !filterText.includes('aiFiltering')) {
+        from.aiFiltering = {
+          ...defaultFormData.aiFiltering,
+          ...from.aiFiltering,
+          prompt: jsonClone(defaultFormData.aiFiltering.prompt),
+        }
+      }
+      return from
+    },
+  ],
 ]
 
 export const useConf = () => {

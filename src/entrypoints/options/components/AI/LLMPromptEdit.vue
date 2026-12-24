@@ -466,7 +466,7 @@ const testModelRef = useTemplateRef('testModel')
           <UButton color="primary" @click="addMessage"> 添加消息 </UButton>
         </div>
         <div class="flex flex-wrap gap-2">
-          <UButton color="info" @click="inputExample()"> 填入纯文本示例值 </UButton>
+          <UButton color="info" @click="inputExample()"> 恢复默认提示词 </UButton>
           <UButton
             v-if="data === 'aiGreeting'"
             color="info"

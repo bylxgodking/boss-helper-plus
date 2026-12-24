@@ -417,9 +417,25 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
 
     let apiError: unknown
+    // 兜底：若自动回复提示词被招呼语模板污染（含 outputformat/招呼语字符串等），改用默认自动回复提示词
+    const configuredPromptText = JSON.stringify(conf.aiReply.prompt ?? '')
+    const promptContaminated = /##\s*outputformat|招呼语字符串|求职小能手/.test(
+      configuredPromptText,
+    )
+    const effectiveReply = promptContaminated
+      ? { ...conf.aiReply, prompt: ctx.conf.defaultFormData.aiReply.prompt }
+      : conf.aiReply
+    if (promptContaminated) {
+      pushAutoReplyLog(
+        'warn',
+        'skip',
+        '检测到自动回复提示词疑似招呼语模板，已临时改用默认自动回复提示词',
+        { uid, model: conf.aiReply.model },
+      )
+    }
     // 不使用 Output.json()：它会给请求强制加 response_format，很多模型/中转不支持
     if (
-      !ctx.chatModel.createAgent(conf.aiReply, 'reply', {
+      !ctx.chatModel.createAgent(effectiveReply, 'reply', {
         onError: (e) => {
           apiError = e
         },
@@ -465,7 +481,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       },
     }
     const fallback = '您好，收到您的消息，我这边会尽快与您沟通，感谢～'
-    const promptText = JSON.stringify(conf.aiReply.prompt ?? '')
+    const promptText = JSON.stringify(effectiveReply.prompt ?? '')
     const promptUsesHistory = promptText.includes('aiReply.history')
     const promptUsesReplies = promptText.includes('replies')
     const hrMessageForPrompt = promptUsesHistory

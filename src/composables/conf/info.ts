@@ -237,5 +237,5 @@ export const defaultFormData: FormData = {
   delayDeliveryInterval: 5,
   delayDeliveryPageNext: 60,
 
-  version: '20260718',
+  version: '20261224',
 }
