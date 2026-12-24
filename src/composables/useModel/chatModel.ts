@@ -113,6 +113,7 @@ export class ChatModel {
     name: MessageRole,
     opt?: {
       json?: boolean
+      onError?: (error: unknown) => void
     },
   ): boolean {
     const conf = this.ctx.models.modelData.value.find((m) => m.key === model.model)
@@ -123,6 +124,10 @@ export class ChatModel {
       model: createModel(conf.data),
       output: opt?.json ? Output.json() : Output.text(),
       allowSystemInMessages: true,
+      onError: ({ error }) => {
+        logger.error(`AI(${name}) 调用错误`, error)
+        opt?.onError?.(error)
+      },
     })
     this.agents.set(name, [agent, conf, model])
     return true

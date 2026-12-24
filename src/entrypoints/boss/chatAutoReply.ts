@@ -74,6 +74,22 @@ function isPlainText(msg: IncomingMsg): boolean {
   return msg.bodyType === 1 && msg.text.length > 0 && msg.type !== 4
 }
 
+/** 提取 AI SDK 底层错误的关键信息（HTTP 状态、响应体、原因），便于定位真实失败原因 */
+function describeApiError(error: unknown): Record<string, unknown> | undefined {
+  if (!error) return undefined
+  const info: Record<string, unknown> = {
+    name: (error as any)?.name,
+    message: error instanceof Error ? error.message : Object.prototype.toString.call(error),
+  }
+  for (const key of ['statusCode', 'url', 'responseBody', 'data', 'cause'] as const) {
+    const value = (error as any)?.[key]
+    if (value !== undefined && value !== null) {
+      info[key] = typeof value === 'string' ? value.slice(0, 600) : value
+    }
+  }
+  return info
+}
+
 export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager) {
   if ((geek as any)[ATTACHED_FLAG]) return
   ;(geek as any)[ATTACHED_FLAG] = true
@@ -244,7 +260,16 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       })
       return
     }
-    if (!ctx.chatModel.createAgent(conf.aiReply, 'reply', { json: true })) {
+    let apiError: unknown
+    // 不使用 Output.json()：它会给请求强制加 response_format，很多模型/中转不支持
+    // 导致流直接报错（NoOutputGeneratedError）。提示词已要求输出 JSON，parseGptJson 可从文本解析。
+    if (
+      !ctx.chatModel.createAgent(conf.aiReply, 'reply', {
+        onError: (e) => {
+          apiError = e
+        },
+      })
+    ) {
       pushAutoReplyLog('warn', 'skip', 'AI 回复模型未配置或模型数据未加载，跳过回复', {
         mid: msg.mid,
         model: conf.aiReply.model,
@@ -310,6 +335,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，改用兜底话术', {
         mid: msg.mid,
         error: String(e),
+        apiError: describeApiError(apiError),
       })
     }
     if (!reply) {
