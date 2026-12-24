@@ -210,6 +210,11 @@ export const defaultFormData: FormData = {
   薪资: {{ jobData.salary }}
   公司: {{ jobData.brand.name }}
   地址: {{ jobData.address }}
+  经验要求: {{ jobData.experienceName }}
+  学历要求: {{ jobData.degreeName }}
+
+  ## 岗位JD
+  {{ jobData.jobDescription }}
 
   ## HR 本轮消息（共 {{ aiReply.messageCount }} 条，请合并理解后判断回复几条）
   {{ aiReply.hrMessage }}`,

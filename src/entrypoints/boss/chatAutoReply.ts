@@ -15,10 +15,12 @@ import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
 import {
   acceptResumeRequest,
+  getBossData,
   getChatHistory,
   getGeekChatFriendIds,
   getGeekChatInbox,
   getGeekFriendList,
+  getJobDetail,
 } from './requests'
 import type { BossGeekFriend } from './requests'
 
@@ -41,6 +43,41 @@ const ATTACHED_FLAG = '__bhAutoReplyAttached'
 interface ConvTurn {
   role: 'hr' | 'me'
   text: string
+}
+
+interface ChatJobInfo {
+  title?: string
+  salary?: string
+  company?: string
+  location?: string
+  jobId?: string
+  lid?: string
+  url?: string
+  description?: string
+  experience?: string
+  degree?: string
+}
+
+/** 从聊天历史的岗位卡片消息（body.jobDesc）提取真实招聘岗位信息 */
+function extractJobInfoFromHistory(rawHistory: any[]): ChatJobInfo | undefined {
+  for (let i = rawHistory.length - 1; i >= 0; i--) {
+    const jd = (rawHistory[i] as any)?.body?.jobDesc
+    if (!jd || typeof jd !== 'object') continue
+    const title = String(jd.title ?? jd.jobName ?? '').trim()
+    const salary = String(jd.salary ?? '').trim()
+    const company = String(jd.company ?? jd.brandName ?? '').trim()
+    const location = String(jd.city ?? jd.locationName ?? jd.address ?? '').trim()
+    const jobId = String(jd.jobId ?? '').trim()
+    const lid = String(jd.lid ?? '').trim()
+    const url = String(jd.url ?? '').trim()
+    const description = String(jd.content ?? jd.description ?? jd.postDescription ?? '').trim()
+    const experience = String(jd.experience ?? jd.experienceName ?? '').trim()
+    const degree = String(jd.education ?? jd.degreeName ?? '').trim()
+    if (title || salary || company || location || description || lid) {
+      return { title, salary, company, location, jobId, lid, url, description, experience, degree }
+    }
+  }
+  return undefined
 }
 
 interface IncomingMsg {
@@ -235,6 +272,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const turnBuffers = new Map<number, IncomingMsg[]>() // 按 HR 合并连续消息
   const turnTimers = new Map<number, ReturnType<typeof setTimeout>>()
   const historyByUid = new Map<number, ConvTurn[]>() // 每个 HR 的最近对话上下文
+  const jobInfoByUid = new Map<number, ChatJobInfo>() // 会话对应的真实招聘岗位信息（来自岗位卡片/BossData/JD接口）
+  const jobDetailTried = new Set<number>()
+  const bossDataTried = new Set<number>()
   const lastRepliedByUid = new Map<number, { text: string; at: number }>() // 已回复内容，避免重复回
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
@@ -359,6 +399,93 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       list.push({ role: isSelf ? 'me' : 'hr', text })
     }
     historyByUid.set(uid, list.slice(-MAX_HISTORY))
+  }
+
+  /** 获取会话对应的真实招聘岗位（不能用 HR 的职称 friend.title 当岗位名） */
+  async function ensureJobInfo(
+    uid: number,
+    friend?: BossGeekFriend,
+  ): Promise<ChatJobInfo | undefined> {
+    let cached = jobInfoByUid.get(uid)
+
+    // 1) 从聊天历史岗位卡片读取 title/salary/lid/JD 摘要（body.jobDesc）
+    if (friend?.encryptBossId && (!cached || !cached.title || !cached.lid)) {
+      try {
+        const history = await getChatHistory(friend.encryptBossId, 80)
+        const info = extractJobInfoFromHistory(history)
+        if (info) {
+          cached = { ...cached, ...info }
+          jobInfoByUid.set(uid, cached)
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (cached?.title && cached?.description) return cached
+
+    // 2) 复用 boss-helper 的 getJobDetail 接口获取完整 JD（securityId + lid）
+    if (friend?.securityId && cached?.lid && !jobDetailTried.has(uid)) {
+      jobDetailTried.add(uid)
+      try {
+        const res = await getJobDetail({ securityId: friend.securityId, lid: cached.lid })
+        const ji = (res as any)?.zpData?.jobInfo
+        if (res?.code === 0 && ji) {
+          const brand = (res as any).zpData?.brandComInfo?.brandName
+          const info: ChatJobInfo = {
+            ...cached,
+            title: String(ji.jobName || ji.positionName || cached.title || '').trim(),
+            salary: String(ji.salaryDesc || cached.salary || '').trim(),
+            company: String(brand || cached.company || '').trim(),
+            location: String(ji.address || ji.locationName || cached.location || '').trim(),
+            experience: String(ji.experienceName || cached.experience || '').trim(),
+            degree: String(ji.degreeName || cached.degree || '').trim(),
+            description: String(ji.postDescription || cached.description || '').trim(),
+          }
+          jobInfoByUid.set(uid, info)
+          cached = info
+        } else {
+          pushAutoReplyLog('warn', 'init', '获取岗位JD失败', {
+            uid,
+            code: res?.code,
+            message: (res as any)?.message,
+          })
+        }
+      } catch (e) {
+        pushAutoReplyLog('warn', 'init', '获取岗位JD异常', { uid, error: String(e) })
+      }
+    }
+    if (cached?.title && cached?.description) return cached
+
+    // 3) BossData 兜底（岗位基础信息，不含完整 JD）
+    if (!cached?.title && friend?.encryptBossId && friend?.securityId && !bossDataTried.has(uid)) {
+      bossDataTried.add(uid)
+      try {
+        const res = await getBossData(
+          { encryptUserId: friend.encryptBossId, securityId: friend.securityId },
+          undefined,
+          1,
+        )
+        const job = res?.job
+        const data = res?.data
+        const info: ChatJobInfo = {
+          ...cached,
+          title: String(job?.jobName ?? '').trim() || cached?.title,
+          salary: String(job?.salaryDesc ?? '').trim() || cached?.salary,
+          company: String(job?.brandName ?? '').trim() || cached?.company,
+          location: String(job?.locationName ?? '').trim() || cached?.location,
+          experience: String(job?.experienceName ?? '').trim() || cached?.experience,
+          degree: String(job?.degreeName ?? '').trim() || cached?.degree,
+          jobId: String(data?.encryptJobId ?? '').trim() || cached?.jobId,
+        }
+        if (info.title) {
+          jobInfoByUid.set(uid, info)
+          cached = info
+        }
+      } catch (e) {
+        pushAutoReplyLog('warn', 'init', '获取岗位基本信息失败', { uid, error: String(e) })
+      }
+    }
+    return cached
   }
 
   mountAutoReplyLogPanel()
@@ -610,17 +737,19 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const priorHistory = formatHistory(uid)
     for (const m of plainMsgs) appendHistory(uid, 'hr', m.text)
 
-    const jobName = friend?.title || '未知岗位'
+    const jobInfo = await ensureJobInfo(uid, friend)
+    // 岗位名必须来自会话岗位卡片/BossData，不能用 HR 的职称（friend.title 是对方身份）
+    const jobName = jobInfo?.title || '未知岗位'
     const jobData = {
       key: `chat::${uid}`,
       jobName,
       positionName: jobName,
-      jobDescription: '',
-      experienceName: '',
-      degreeName: '',
-      salary: '',
-      address: '',
-      city: '',
+      jobDescription: jobInfo?.description || '',
+      experienceName: jobInfo?.experience || '',
+      degreeName: jobInfo?.degree || '',
+      salary: jobInfo?.salary || '',
+      address: jobInfo?.location || '',
+      city: jobInfo?.location || '',
       showSkills: [],
       jobLabels: [],
       skills: [],
@@ -631,7 +760,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         certificated: false,
       },
       brand: {
-        name: friend?.brandName || '',
+        name: jobInfo?.company || friend?.brandName || '',
         logo: '',
         scale: '',
         industry: '',
@@ -643,19 +772,37 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const promptText = JSON.stringify(effectiveReply.prompt ?? '')
     const promptUsesHistory = promptText.includes('aiReply.history')
     const promptUsesReplies = promptText.includes('replies')
+    const promptUsesJd = promptText.includes('jobData.jobDescription')
+    // 旧提示词未引用岗位JD时，把真实岗位信息+JD拼进消息，避免 AI 只看到 HR 身份或缺少岗位上下文
+    const jobContext = [
+      `【真实招聘岗位】岗位名：${jobName}`,
+      jobInfo?.salary ? `薪资：${jobInfo.salary}` : '',
+      `公司：${jobData.brand.name}`,
+      jobInfo?.location ? `地址：${jobInfo.location}` : '',
+      jobInfo?.experience ? `经验要求：${jobInfo.experience}` : '',
+      jobInfo?.degree ? `学历要求：${jobInfo.degree}` : '',
+      jobInfo?.description ? `岗位JD：\n${jobInfo.description.slice(0, 3000)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    const hrMessageWithJob = promptUsesJd ? hrMessage : `${jobContext}\n\n【HR 消息】\n${hrMessage}`
     const hrMessageForPrompt = promptUsesHistory
-      ? hrMessage
+      ? hrMessageWithJob
       : priorHistory
-        ? `【最近对话】\n${priorHistory}\n【本轮 HR 消息】\n${hrMessage}`
-        : hrMessage
+        ? `【最近对话】\n${priorHistory}\n【本轮 HR 消息】\n${hrMessageWithJob}`
+        : hrMessageWithJob
     pushAutoReplyLog('info', 'reply', `调用 AI 生成回复 (uid=${uid})`, {
       model: conf.aiReply.model,
       mids,
       messageCount: plainMsgs.length,
+      jobName,
+      jobInfo,
+      hrTitle: friend?.title || '',
       hrMessage,
       history: priorHistory,
       promptUsesHistory,
       promptUsesReplies,
+      promptUsesJd,
     })
 
     let replies: string[] = []
@@ -1041,6 +1188,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           const history = await getChatHistory(friend.encryptBossId, 30)
           const sorted = [...history].sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
           seedHistoryFromRaw(uid, sorted, selfUid)
+          const historyJob = extractJobInfoFromHistory(sorted)
+          if (historyJob) jobInfoByUid.set(uid, { ...jobInfoByUid.get(uid), ...historyJob })
           // 只处理「最后一条消息是对方（HR）发的」
           const meaningful = sorted.filter((m) => Number(m?.type ?? 0) !== 4)
           const last = meaningful[meaningful.length - 1]
