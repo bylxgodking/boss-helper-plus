@@ -134,9 +134,17 @@ export const defaultFormData: FormData = {
   }
 
   interface aiFiltering {
+    reject: boolean; // 岗位明显不符合目标岗位或命中硬性排除条件时为 true，直接跳过该岗位
+    rejectReason?: string; // reject 为 true 时说明原因
     negative: aiFilteringItem[]; // 扣分项
     positive: aiFilteringItem[] ; // 加分项
   }
+
+  ## 硬性判断（最高优先级）
+  - 目标岗位：{{ aiFiltering.targetRole }}
+  - 硬性排除条件：{{ aiFiltering.exclude }}
+  岗位与「目标岗位」明显不符，或岗位名/描述中命中「硬性排除条件」时，必须设 reject=true 并填写 rejectReason，此时 negative/positive 可给空数组。
+  如果未填写目标岗位或未填写排除条件，则忽略对应项；两者都为空时 reject 固定为 false。
 
   ## 求职者需求
   - 加分: 双休,早九晚五,新技术,机会多,年轻人多 每个加分项 10分
@@ -159,10 +167,51 @@ export const defaultFormData: FormData = {
       },
     ],
     score: 10,
+    targetRole: '',
+    exclude: '',
   },
   aiReply: {
     enable: false,
-    prompt: [{ role: 'user', content: '帮我写一个回复的提示' }],
+    prerequisites: '',
+    prompt: [
+      {
+        role: 'system',
+        content: `## 角色
+  你是求职者的自动回复助手，根据 HR 的消息和求职者设定的前提条件，判断是否需要回复以及如何回复。
+
+  最终只返回下面格式的 JSON 字符串，不要有任何其他字符：
+  interface aiReplyResult {
+    reply: string; // 要发送给 HR 的回复正文；不需要回复时为空字符串
+    skip: boolean; // 满足以下任一情况时为 true，此时 reply 必须为空字符串
+    reason: string; // 回复或跳过的原因，便于日志记录
+  }
+
+  ## 判定规则
+  1. 只处理 HR 发来的内容；如果是系统通知、简历/电话/微信交换卡片、面试邀约卡片等非人工文本，一律 skip=true。
+  2. 涉及个人隐私（身份证号、银行卡、验证码、转账、押金、详细家庭住址等）、薪资/条件与求职者前提明显冲突、或问题超出已知信息无法回答时，skip=true，不要编造也不强行回复。
+  3. 同一话题若已由求职者本人回复过，或明显是重复/寒暄无需回应，skip=true，避免刷屏。
+  4. 需要回复时，语气礼貌简洁，仅使用求职者提供的前提条件和岗位信息，不虚构经历、薪资、学历、到岗时间等事实。
+
+  ## 求职者前提条件
+  {{ aiReply.prerequisites }}`,
+      },
+      {
+        role: 'user',
+        content: `## 当前岗位信息
+  岗位名: {{ jobData.jobName }}
+  薪资: {{ jobData.salary }}
+  公司: {{ jobData.brand.name }}
+  地址: {{ jobData.address }}
+
+  ## HR 消息
+  {{ aiReply.hrMessage }}`,
+      },
+    ],
+  },
+  resume: {
+    enable: false,
+    resumeId: '',
+    resumeName: '',
   },
   amap: {
     key: '',

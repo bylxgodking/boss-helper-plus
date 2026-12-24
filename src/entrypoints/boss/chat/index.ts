@@ -7,6 +7,8 @@ import { ProtoBufferMessage } from './geek-chat-core'
 export class GeekChatClientManager {
   client!: mqtt.MqttClient
   msgBuilder!: ProtoBufferMessage
+  /** 收到服务器下发的 ChatProtocol 时回调（用于自动回复 HR / 自动发简历） */
+  onMessage?: (protocol: any) => void
 
   private connecting?: Promise<void>
   private reconnectTimer?: ReturnType<typeof setTimeout>
@@ -147,12 +149,13 @@ export class GeekChatClientManager {
       }
     })
     client.on('message', (topic, payload, packet) => {
-      this.logProtocol('收到服务器消息', topic, payload, {
+      const protocol = this.logProtocol('收到服务器消息', topic, payload, {
         mqttMessageId: packet.messageId,
         qos: packet.qos,
         dup: packet.dup,
         retain: packet.retain,
       })
+      if (protocol) this.onMessage?.(protocol)
     })
     client.on('packetsend', (packet) => {
       if (packet.cmd !== 'publish') return
@@ -279,6 +282,7 @@ export class GeekChatClientManager {
         protocol: parsed,
         protocolJson,
       })
+      return parsed
     } catch (error) {
       const preview = payload.subarray(0, 2048)
       logger.warn(`消息发送ws: ${direction} Protobuf 解析失败`, {
@@ -288,6 +292,7 @@ export class GeekChatClientManager {
         rawText: new TextDecoder().decode(preview),
         truncated: payload.byteLength > preview.byteLength,
       })
+      return null
     }
   }
 }

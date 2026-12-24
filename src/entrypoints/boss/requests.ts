@@ -297,3 +297,97 @@ export async function uploadImage(securityId: string, file: File) {
     },
   }
 }
+
+export interface BossResumeAttachment {
+  resumeId: string
+  showName: string
+  fileName: string
+  resumeSize: number
+  suffixName: string
+  cvId?: string
+}
+
+/** 获取当前账号的附件简历列表（同源接口，已实机验证 zpData.attachmentList） */
+export async function getResumeList(): Promise<BossResumeAttachment[]> {
+  const token = window?.Cookie.get('bst')
+  if (!token) throw new Error('没有获取到token，请刷新BOSS页面重试')
+  const res: {
+    code: number
+    message: string
+    zpData?: { attachmentList?: BossResumeAttachment[] }
+  } = await fetch('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json', {
+    headers: { Zp_token: token },
+    credentials: 'include',
+    signal: AbortSignal.timeout(10_000),
+  }).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`获取简历列表失败:${res.message}`)
+  return (res.zpData?.attachmentList ?? []).map((item) => ({
+    resumeId: item.resumeId,
+    showName: item.showName || item.fileName || '未命名简历',
+    fileName: item.fileName || '',
+    resumeSize: item.resumeSize,
+    suffixName: item.suffixName || '',
+    cvId: item.cvId,
+  }))
+}
+
+/**
+ * 同意 HR 的附件简历索要并发送指定简历（type=4）。
+ * 触发条件：MQTT 收到 body.type===7 且文本含「我想要一份您的附件简历，您是否同意」。
+ */
+export async function acceptResumeRequest(data: {
+  securityId: string
+  mid: string
+  encryptResumeId: string
+}): Promise<void> {
+  const token = window?.Cookie.get('bst')
+  if (!token) throw new Error('没有获取到token，无法发送简历')
+  const body = new URLSearchParams()
+  body.append('securityId', data.securityId)
+  body.append('type', '4')
+  body.append('mid', data.mid)
+  body.append('encryptResumeId', data.encryptResumeId)
+  const res: { code: number; message: string } = await fetch(
+    'https://www.zhipin.com/wapi/zpchat/exchange/accept',
+    {
+      method: 'POST',
+      headers: {
+        Zp_token: token,
+        'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      },
+      body: body.toString(),
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+    },
+  ).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`发送简历失败:${res.message}`)
+}
+
+export interface BossGeekFriend {
+  uid: number
+  encryptBossId: string
+  securityId: string
+  encryptJobId: string
+  brandName: string
+  title: string
+  name: string
+}
+
+/** 按 bossId 查询会话所需的 securityId / encryptBossId 及岗位信息 */
+export async function getGeekFriendList(friendIds: number[]): Promise<BossGeekFriend[]> {
+  if (!friendIds.length) return []
+  const ids = friendIds.slice(0, 199).join(',')
+  const res: {
+    code: number
+    message: string
+    zpData?: { result?: BossGeekFriend[] }
+  } = await fetch(
+    `https://www.zhipin.com/wapi/zprelation/friend/getGeekFriendList.json?friendIds=${ids}`,
+    {
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+    },
+  ).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`获取联系人信息失败:${res.message}`)
+  return res.zpData?.result ?? []
+}

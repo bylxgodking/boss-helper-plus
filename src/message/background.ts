@@ -34,6 +34,48 @@ export class BackgroundCounter {
     await browser.runtime.openOptionsPage()
     return true
   }
+
+  /** 从扩展上下文读取 BOSS 附件简历列表（选项页无法直接访问页面 window.Cookie） */
+  async getBossResumeList(): Promise<
+    Array<{
+      resumeId: string
+      showName: string
+      fileName: string
+      resumeSize: number
+      suffixName: string
+      cvId?: string
+    }>
+  > {
+    const cookie = await browser.cookies.get({ name: 'bst', url: 'https://www.zhipin.com' })
+    if (!cookie?.value) throw new Error('未登录 BOSS 或无法读取 bst，请先在网页登录 BOSS 直聘')
+    const res: {
+      code: number
+      message: string
+      zpData?: {
+        attachmentList?: Array<{
+          resumeId: string
+          showName: string
+          fileName: string
+          resumeSize: number
+          suffixName: string
+          cvId?: string
+        }>
+      }
+    } = await fetch('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json', {
+      headers: { Zp_token: cookie.value },
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+    }).then((r) => r.json())
+    if (res.code !== 0) throw new Error(`获取简历列表失败:${res.message}`)
+    return (res.zpData?.attachmentList ?? []).map((item) => ({
+      resumeId: item.resumeId,
+      showName: item.showName || item.fileName || '未命名简历',
+      fileName: item.fileName || '',
+      resumeSize: item.resumeSize,
+      suffixName: item.suffixName || '',
+      cvId: item.cvId,
+    }))
+  }
   async request(args: {
     url: string
     data: RequestInit

@@ -11,12 +11,15 @@ const helper = useHelper()
 const active = ref('aiGreeting')
 const greetingEditor = ref<InstanceType<typeof LLMPromptEdit> | null>(null)
 const filteringEditor = ref<InstanceType<typeof LLMPromptEdit> | null>(null)
+const replyEditor = ref<InstanceType<typeof LLMPromptEdit> | null>(null)
 const isDirty = computed(() =>
-  Boolean(greetingEditor.value?.isDirty || filteringEditor.value?.isDirty),
+  Boolean(
+    greetingEditor.value?.isDirty || filteringEditor.value?.isDirty || replyEditor.value?.isDirty,
+  ),
 )
 
 async function save(options?: { silent?: boolean }): Promise<boolean> {
-  for (const editor of [greetingEditor.value, filteringEditor.value]) {
+  for (const editor of [greetingEditor.value, filteringEditor.value, replyEditor.value]) {
     if (editor?.isDirty && !(await editor.save(options))) return false
   }
   return true
@@ -27,9 +30,10 @@ const running = computed(() => helper.workflow?.status.value === 'running')
 const items = [
   { label: '招呼语', value: 'aiGreeting', slot: 'greeting' as const },
   { label: '筛选', value: 'aiFiltering', slot: 'filtering' as const },
+  { label: '自动回复 HR', value: 'aiReply', slot: 'reply' as const },
 ]
 
-async function toggle(data: 'aiGreeting' | 'aiFiltering', enabled: boolean) {
+async function toggle(data: 'aiGreeting' | 'aiFiltering' | 'aiReply', enabled: boolean) {
   conf.formData[data].enable = enabled
 }
 </script>
@@ -40,7 +44,7 @@ async function toggle(data: 'aiGreeting' | 'aiFiltering', enabled: boolean) {
     data-help="AI 配置, 使用AI招呼语之前推荐禁用boss自带招呼语"
   >
     <p class="text-sm text-muted">
-      先在提供商管理中配置模型，再分别设置招呼语和岗位筛选。 提示词支持变量渲染，详见
+      先在提供商管理中配置模型，再分别设置招呼语、岗位筛选和自动回复 HR。 提示词支持变量渲染，详见
       <ULink
         to="https://github.com/ocyss/boss-helper/blob/main/TEMPLATE_VARIABLES.md"
         target="_blank"
@@ -69,6 +73,21 @@ async function toggle(data: 'aiGreeting' | 'aiFiltering', enabled: boolean) {
             @update:model-value="toggle('aiFiltering', $event)"
           />
           <LLMPromptEdit ref="filteringEditor" data="aiFiltering" />
+        </div>
+      </template>
+      <template #reply>
+        <div class="flex flex-col gap-4 pt-4">
+          <USwitch
+            :model-value="conf.formData.aiReply.enable"
+            label="启用 AI 自动回复 HR"
+            @update:model-value="toggle('aiReply', $event)"
+          />
+          <p class="text-xs text-muted">
+            HR 发来消息时自动判断并回复，支持多轮；每条未读消息按消息 ID
+            幂等处理，无法回答或涉及隐私时自动跳过。开启前请在「简历投递配置」中选择要发送的简历，以便
+            HR 索要简历时自动发送。
+          </p>
+          <LLMPromptEdit ref="replyEditor" data="aiReply" />
         </div>
       </template>
     </UTabs>

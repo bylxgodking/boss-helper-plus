@@ -15,6 +15,7 @@ import elmGetter from '@/utils/elmGetter'
 import { logger } from '@/utils/logger'
 
 import { GeekChatClientManager } from './chat'
+import { attachAutoReply } from './chatAutoReply'
 import type { BoosJobData } from './delivery'
 import { bossWorkflow } from './delivery'
 import { uploadImage } from './requests'
@@ -301,6 +302,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
     this.initNetConf()
     const contentElm = elm.querySelector<HTMLDivElement>('.recommend-result-inner')
     this.geek = new GeekChatClientManager()
+    attachAutoReply(this, this.geek)
 
     watch(
       appearanceConf.value,

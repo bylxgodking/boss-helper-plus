@@ -37,8 +37,23 @@ export interface FormData {
     beforeImages?: string[]
     afterImages?: string[]
   }
-  aiFiltering: FormDataAi & { score: number }
-  aiReply: FormDataAi
+  aiFiltering: FormDataAi & {
+    score: number
+    /** 目标岗位，例如「Agent 开发」，AI 据此判断岗位是否匹配 */
+    targetRole: string
+    /** 硬性排除条件，例如「数据标注、客服、销售」，命中即拒绝 */
+    exclude: string
+  }
+  aiReply: FormDataAi & {
+    /** 用户配置的自动回复前提条件，例如薪资范围、仅线上面试等 */
+    prerequisites: string
+  }
+  /** 自动发送附件简历配置（HR 索要简历时自动发送所选简历） */
+  resume: {
+    enable: boolean
+    resumeId: string
+    resumeName: string
+  }
   amap: {
     key: string
     origins: string

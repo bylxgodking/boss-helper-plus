@@ -11,6 +11,7 @@ import CustomGreeting from './CustomGreeting.vue'
 import FormItem from './Form/FormItem.vue'
 import FormRange from './Form/FormRange.vue'
 import FormSelect from './Form/FormSelect.vue'
+import ResumeSelect from './ResumeSelect.vue'
 import SalaryRange from './SalaryRange.vue'
 
 const props = defineProps<{
@@ -73,6 +74,7 @@ const exp = computed(() => {
     />
   </FormItem>
   <SalaryRange v-else-if="item.type === 'salaryRange'" />
+  <ResumeSelect v-else-if="item.type === 'resume'" />
 
   <UFormField v-else-if="item.type === 'inputNumber'" v-bind="item.fieldProps">
     <UInputNumber v-model="conf.formData[item.key]" v-bind="item.inputNumberProps" />

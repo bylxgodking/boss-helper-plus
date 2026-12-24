@@ -1,0 +1,229 @@
+import { counter } from '@/message'
+import { parseGptJson } from '@/utils/ai'
+import { logger } from '@/utils/logger'
+
+import type { GeekChatClientManager } from './chat'
+import type { BossHelperCtx } from './index'
+import { acceptResumeRequest, getGeekFriendList } from './requests'
+import type { BossGeekFriend } from './requests'
+
+const PROCESSED_MIDS_KEY = 'local:ai-reply-mids'
+const MAX_PROCESSED_MIDS = 500
+
+interface IncomingMsg {
+  mid: string
+  fromUid: number
+  type: number
+  bodyType: number
+  text: string
+  securityId: string
+}
+
+function msgText(body: any): string {
+  if (!body) return ''
+  if (typeof body.text === 'string') return body.text.trim()
+  return ''
+}
+
+function toIncomingMsg(raw: any, selfUid: number): IncomingMsg | null {
+  const mid = String(raw?.mid ?? '')
+  const fromUid = Number(raw?.from?.uid ?? 0)
+  if (!mid || !fromUid || fromUid === selfUid) return null
+  return {
+    mid,
+    fromUid,
+    type: Number(raw?.type ?? 0),
+    bodyType: Number(raw?.body?.type ?? 0),
+    text: msgText(raw?.body),
+    securityId: String(raw?.securityId ?? ''),
+  }
+}
+
+/** 是否 HR 索要附件简历（body.type===7 还包含换微信/换电话，必须按文本区分） */
+function isResumeRequest(msg: IncomingMsg): boolean {
+  return (
+    msg.bodyType === 7 &&
+    msg.text.length > 0 &&
+    (msg.text.includes('我想要一份您的附件简历') ||
+      msg.text.includes('附件简历，您是否同意') ||
+      msg.text.includes('发送一份简历'))
+  )
+}
+
+/** 仅处理人工文本消息；过滤系统通知、交换卡片、约面卡片等 */
+function isPlainText(msg: IncomingMsg): boolean {
+  return msg.bodyType === 1 && msg.text.length > 0 && msg.type !== 4
+}
+
+export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager) {
+  const processed = new Set<string>()
+  let queue: Promise<void> = Promise.resolve()
+  const friends = new Map<number, BossGeekFriend>()
+
+  async function loadProcessed() {
+    try {
+      const stored = await counter.storageGet<string[]>(PROCESSED_MIDS_KEY, [])
+      if (Array.isArray(stored)) stored.forEach((mid) => processed.add(mid))
+    } catch (e) {
+      logger.warn('自动回复: 读取已处理消息失败', e)
+    }
+  }
+
+  async function markProcessed(mid: string) {
+    processed.add(mid)
+    if (processed.size > MAX_PROCESSED_MIDS) {
+      const list = [...processed].slice(-MAX_PROCESSED_MIDS)
+      processed.clear()
+      list.forEach((m) => processed.add(m))
+    }
+    try {
+      await counter.storageSet(PROCESSED_MIDS_KEY, [...processed])
+    } catch (e) {
+      logger.warn('自动回复: 保存已处理消息失败', e)
+    }
+  }
+
+  async function getFriend(uid: number): Promise<BossGeekFriend | undefined> {
+    if (friends.has(uid)) return friends.get(uid)
+    try {
+      const list = await getGeekFriendList([uid])
+      const friend = list.find((f) => Number(f.uid) === uid)
+      if (friend) friends.set(uid, friend)
+      return friend
+    } catch (e) {
+      logger.warn('自动回复: 获取联系人信息失败', { uid, e })
+      return undefined
+    }
+  }
+
+  async function sendText(uid: number, encryptUid: string, text: string) {
+    await geek.connect()
+    const stanza = {
+      uid,
+      friendSource: 0,
+      encryptUid,
+      encryptGid: '',
+      clientMid: Date.now(),
+    }
+    const m = geek.msgBuilder.createTextMessage(stanza, { text })
+    await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
+  }
+
+  async function handle(msg: IncomingMsg) {
+    const conf = ctx.conf.formData
+    const friend = await getFriend(msg.fromUid)
+    const securityId = msg.securityId || friend?.securityId || ''
+
+    // 1) HR 索要简历：同意并发送用户所选附件简历
+    if (conf.resume.enable && conf.resume.resumeId && isResumeRequest(msg)) {
+      if (!securityId) {
+        logger.warn('自动发送简历: 缺少 securityId，跳过', { mid: msg.mid, uid: msg.fromUid })
+      } else {
+        try {
+          await acceptResumeRequest({
+            securityId,
+            mid: msg.mid,
+            encryptResumeId: conf.resume.resumeId,
+          })
+          logger.info('自动发送简历: 已同意并发送', {
+            mid: msg.mid,
+            resumeName: conf.resume.resumeName,
+          })
+        } catch (e) {
+          logger.error('自动发送简历: 发送失败', e)
+        }
+      }
+      return
+    }
+
+    // 2) AI 自动回复 HR 文本消息
+    if (!conf.aiReply.enable || !isPlainText(msg)) return
+    if (!ctx.chatModel.createAgent(conf.aiReply, 'reply', { json: true })) {
+      logger.warn('自动回复: AI 回复模型未配置')
+      return
+    }
+
+    const jobName = friend?.title || '未知岗位'
+    const jobData = {
+      key: `chat::${msg.fromUid}`,
+      jobName,
+      positionName: jobName,
+      jobDescription: '',
+      experienceName: '',
+      degreeName: '',
+      salary: '',
+      address: '',
+      city: '',
+      showSkills: [],
+      jobLabels: [],
+      skills: [],
+      boss: {
+        name: friend?.name || '',
+        title: friend?.title || '',
+        avatar: '',
+        certificated: false,
+      },
+      brand: {
+        name: friend?.brandName || '',
+        logo: '',
+        scale: '',
+        industry: '',
+        introduce: '',
+        labels: [],
+      },
+    }
+    try {
+      const content = await ctx.chatModel
+        .chat(
+          'reply',
+          {
+            jobData,
+            rawData: null,
+            state: {},
+            aiReply: {
+              prerequisites: conf.aiReply.prerequisites,
+              hrMessage: msg.text,
+            },
+          } as any,
+          { disableMessages: true },
+        )
+        .then((r) => r.text)
+      const result = parseGptJson<{ reply?: string; skip?: boolean; reason?: string }>(content)
+      if (result?.skip || !result?.reply?.trim()) {
+        logger.info('自动回复: 跳过', { mid: msg.mid, reason: result?.reason ?? '无回复内容' })
+        return
+      }
+      await sendText(msg.fromUid, friend?.encryptBossId || '', result.reply.trim())
+      logger.info('自动回复: 已发送', { mid: msg.mid, reason: result.reason })
+    } catch (e) {
+      logger.error('自动回复: 生成或发送失败', e)
+    }
+  }
+
+  const init = loadProcessed()
+
+  geek.onMessage = (protocol) => {
+    const messages = protocol?.messages
+    if (!Array.isArray(messages)) return
+    const selfUid = geek.msgBuilder?.config.userId ?? 0
+    const incoming = messages
+      .map((raw: any) => toIncomingMsg(raw, selfUid))
+      .filter((m: IncomingMsg | null): m is IncomingMsg => m !== null)
+    if (!incoming.length) return
+    void init.then(() => {
+      for (const msg of incoming) {
+        if (processed.has(msg.mid)) continue
+        // 同步加入内存集合，避免 MQTT 重连/重推导致重复回复；持久化写入串行到队列
+        processed.add(msg.mid)
+        queue = queue
+          .then(async () => {
+            await markProcessed(msg.mid)
+            await handle(msg)
+          })
+          .catch((e) => {
+            logger.error('自动回复: 队列任务异常', e)
+          })
+      }
+    })
+  }
+}

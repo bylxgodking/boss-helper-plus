@@ -35,6 +35,10 @@ export class ContentCounter implements BackgroundCounter {
     return this.background.openOptionsPage()
   }
 
+  async getBossResumeList(...args: Parameters<BackgroundCounter['getBossResumeList']>) {
+    return this.background.getBossResumeList(...args)
+  }
+
   async request(...args: Parameters<BackgroundCounter['request']>) {
     return this.background.request(...args)
   }

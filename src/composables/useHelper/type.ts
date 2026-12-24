@@ -146,6 +146,7 @@ export type ConfigItem =
             | 'address'
             | 'appearance'
             | 'checkbox-expire'
+            | 'resume'
           )
       extra?: { [key: string]: any }
     }

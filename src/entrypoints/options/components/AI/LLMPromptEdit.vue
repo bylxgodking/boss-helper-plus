@@ -33,6 +33,13 @@ const currentModel = ref(conf.formData[props.data].model)
 const modelItems = computed(() => model.modelData.value.map((v) => v as SelectMenuItem))
 
 const score = ref(props.data === 'aiFiltering' ? (conf.formData[props.data].score ?? 10) : 10)
+const targetRole = ref(
+  props.data === 'aiFiltering' ? (conf.formData.aiFiltering.targetRole ?? '') : '',
+)
+const exclude = ref(props.data === 'aiFiltering' ? (conf.formData.aiFiltering.exclude ?? '') : '')
+const prerequisites = ref(
+  props.data === 'aiReply' ? (conf.formData.aiReply.prerequisites ?? '') : '',
+)
 
 const greetingJson = ref(props.data === 'aiGreeting' && !!conf.formData.aiGreeting.json)
 const beforeImages = ref<string[]>([...(conf.formData.aiGreeting.beforeImages ?? [])])
@@ -59,7 +66,10 @@ function draftSnapshot() {
   return {
     model: currentModel.value,
     prompt: jsonClone(message.value),
-    ...(props.data === 'aiFiltering' ? { score: score.value } : {}),
+    ...(props.data === 'aiFiltering'
+      ? { score: score.value, targetRole: targetRole.value, exclude: exclude.value }
+      : {}),
+    ...(props.data === 'aiReply' ? { prerequisites: prerequisites.value } : {}),
     ...(props.data === 'aiGreeting'
       ? {
           json: greetingJson.value,
@@ -300,6 +310,9 @@ async function testJob() {
               jobData: item.job,
               rawData: null,
               state: {},
+              ...(props.data === 'aiFiltering'
+                ? { aiFiltering: { targetRole: targetRole.value, exclude: exclude.value } }
+                : {}),
             },
             {
               disableMessages: true,
@@ -362,6 +375,11 @@ async function savePrompt(options?: { silent?: boolean } | Event): Promise<boole
 
   if (props.data === 'aiFiltering') {
     conf.formData[props.data].score = draft.score!
+    conf.formData.aiFiltering.targetRole = draft.targetRole!
+    conf.formData.aiFiltering.exclude = draft.exclude!
+  }
+  if (props.data === 'aiReply') {
+    conf.formData.aiReply.prerequisites = draft.prerequisites!
   }
   if (props.data === 'aiGreeting') {
     conf.formData.aiGreeting.json = greetingJson.value
@@ -395,11 +413,41 @@ const testModelRef = useTemplateRef('testModel')
 <template>
   <section class="flex min-w-0 flex-col gap-4">
     <div class="flex min-w-0 flex-col gap-4">
-      <div v-if="data === 'aiFiltering'">
-        <UFormField label="过滤分数">
+      <div v-if="data === 'aiFiltering'" class="flex flex-col gap-3">
+        <UFormField label="过滤分数" help="AI 正负分合计低于该分数时跳过岗位；硬性排除优先于分数">
           <UInputNumber v-model="score" :min="-100" :max="100" size="sm" placeholder="请输入分数" />
         </UFormField>
+        <UFormField
+          label="目标岗位"
+          help="例如「Agent 开发」。岗位与该目标明显不符时，AI 会直接拒绝（留空则不启用此判断）"
+        >
+          <UInput v-model="targetRole" size="sm" placeholder="例如：Agent 开发" class="w-full" />
+        </UFormField>
+        <UFormField
+          label="硬性排除条件"
+          help="例如「数据标注、客服、销售」。岗位名或 JD 命中任一条件时直接拒绝（留空则不启用）"
+        >
+          <UInput
+            v-model="exclude"
+            size="sm"
+            placeholder="例如：数据标注、客服、销售"
+            class="w-full"
+          />
+        </UFormField>
       </div>
+      <UFormField
+        v-if="data === 'aiReply'"
+        label="前提条件"
+        help="用自然语言写明你的底线，例如：薪资不低于 20K、仅接受线上面试、不接受外包/驻场、双休等。AI 会据此判断回复或跳过。"
+      >
+        <UTextarea
+          v-model="prerequisites"
+          :rows="3"
+          autoresize
+          placeholder="例如：期望薪资 20-30K，只接受线上面试，不接受外包和驻场；涉及身份证、银行卡、验证码等隐私不回复"
+          class="w-full"
+        />
+      </UFormField>
       <UFormField v-if="data === 'aiGreeting'" label="JSON 模式">
         <USwitch :model-value="greetingJson" @update:model-value="toggleGreetingJson" />
       </UFormField>

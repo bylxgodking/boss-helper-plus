@@ -97,6 +97,8 @@ export function parseFiltering(content: string) {
     score: number
   }
   const res = parseGptJson<{
+    reject?: boolean
+    rejectReason?: string
     negative: Item[]
     positive: Item[]
   }>(content)
@@ -111,8 +113,12 @@ export function parseFiltering(content: string) {
   }
 
   const rating = (data?.positive?.score ?? 0) - (data?.negative?.score ?? 0)
+  const reject = res?.reject === true
+  const rejectReason = typeof res?.rejectReason === 'string' ? res.rejectReason.trim() : ''
 
-  const message = `分数${rating}\n消极:${data?.negative?.reason}\n\n积极:${data?.positive?.reason}`
+  const message = reject
+    ? `AI硬性排除${rejectReason ? `: ${rejectReason}` : ''}`
+    : `分数${rating}\n消极:${data?.negative?.reason}\n\n积极:${data?.positive?.reason}`
 
-  return { res, message, rating, data }
+  return { res, message, rating, data, reject, rejectReason }
 }

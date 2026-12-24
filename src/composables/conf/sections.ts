@@ -168,6 +168,22 @@ export function useConfigSections() {
           value: 'address',
           items: [{ type: 'address', key: 'address' }],
         },
+        {
+          label: '简历投递配置',
+          value: 'resume',
+          items: [
+            {
+              type: 'alert',
+              id: 'resume-config-alert',
+              title: '在 BOSS 网页登录后，从附件简历中选择一份；HR 索要简历时自动发送',
+              description:
+                '仅响应 BOSS 聊天中的「我想要一份您的附件简历，您是否同意」请求，不会主动向 HR 发送简历。',
+              color: 'success',
+              showIcon: true,
+            },
+            { type: 'resume', key: 'resume' },
+          ],
+        },
         conf.configLevel.intermediate && {
           label: '延迟配置',
           value: 'delay',
