@@ -74,6 +74,21 @@ function isPlainText(msg: IncomingMsg): boolean {
   return msg.bodyType === 1 && msg.text.length > 0 && msg.type !== 4
 }
 
+/** 兼容两种输出：JSON {reply, reason} 或直接输出纯文本回复 */
+function parseReply(content: string): { reply: string; reason: string } {
+  const trimmed = content.trim()
+  // 模型可能用 ```json 代码块包裹 JSON
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+  const candidate = fenced?.[1]?.trim() ?? trimmed
+  const parsed = parseGptJson<{ reply?: string; reason?: string }>(candidate)
+  if (parsed?.reply && typeof parsed.reply === 'string' && parsed.reply.trim()) {
+    return { reply: parsed.reply.trim(), reason: parsed.reason ?? '' }
+  }
+  // 非 JSON：整段文本即为回复正文（去掉首尾多余引号）
+  const plain = candidate.replace(/^["「"]+|["」"]+$/g, '').trim()
+  return { reply: plain, reason: plain ? 'AI 直接输出文本回复' : '' }
+}
+
 /** 提取 AI SDK 底层错误的关键信息（HTTP 状态、响应体、原因），便于定位真实失败原因 */
 function describeApiError(error: unknown): Record<string, unknown> | undefined {
   if (!error) return undefined
@@ -328,9 +343,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         )
         .then((r) => r.text)
       aiRaw = content
-      const result = parseGptJson<{ reply?: string; reason?: string }>(content)
-      reply = result?.reply?.trim() || ''
-      reason = result?.reason ?? ''
+      const result = parseReply(content)
+      reply = result.reply
+      reason = result.reason
     } catch (e) {
       pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，改用兜底话术', {
         mid: msg.mid,

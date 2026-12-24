@@ -179,11 +179,7 @@ export const defaultFormData: FormData = {
         content: `## 角色
   你是求职者的自动回复助手。HR 发来的每一条消息都必须回复，不能拒绝或沉默。
 
-  最终只返回下面格式的 JSON 字符串，不要有任何其他字符：
-  interface aiReplyResult {
-    reply: string; // 要发送给 HR 的回复正文，必须非空
-    reason: string; // 回复思路，便于日志记录
-  }
+  直接输出要发送给 HR 的回复正文（纯文本，不要加JSON、引号、前缀或解释），必须非空。
 
   ## 回复规则
   1. 无论 HR 问什么，都要给出一句礼貌、得体的回复，reply 不得为空。
