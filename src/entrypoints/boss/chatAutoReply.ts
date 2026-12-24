@@ -1,14 +1,29 @@
+import { ref } from 'vue'
+
 import { counter } from '@/message'
 import { parseGptJson } from '@/utils/ai'
 
-import { mountAutoReplyLogPanel, pushAutoReplyLog } from './autoReplyLog'
+import {
+  mountAutoReplyLogPanel,
+  pushAutoReplyLog,
+  refreshAutoReplyToolbar,
+  registerAutoReplyToolbar,
+} from './autoReplyLog'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
-import { acceptResumeRequest, getGeekFriendList } from './requests'
+import {
+  acceptResumeRequest,
+  getChatHistory,
+  getGeekChatFriendIds,
+  getGeekFriendList,
+} from './requests'
 import type { BossGeekFriend } from './requests'
 
 const PROCESSED_MIDS_KEY = 'local:ai-reply-mids'
+const RUNNING_KEY = 'local:auto-reply-running'
+const PENDING_KEY = 'local:auto-reply-pending'
 const MAX_PROCESSED_MIDS = 500
+const MAX_PENDING = 200
 const ATTACHED_FLAG = '__bhAutoReplyAttached'
 
 interface IncomingMsg {
@@ -19,6 +34,9 @@ interface IncomingMsg {
   text: string
   securityId: string
 }
+
+const running = ref(false)
+const pending = ref<IncomingMsg[]>([])
 
 function msgText(body: any): string {
   if (!body) return ''
@@ -61,10 +79,20 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   ;(geek as any)[ATTACHED_FLAG] = true
 
   const processed = new Set<string>()
-  let queue: Promise<void> = Promise.resolve()
+  const pendingMids = new Set<string>()
   const friends = new Map<number, BossGeekFriend>()
+  let draining = false
+  let init: Promise<void>
 
   mountAutoReplyLogPanel()
+
+  registerAutoReplyToolbar(
+    () => ({ running: running.value, pending: pending.value.length }),
+    () => {
+      if (running.value) stop()
+      else void start()
+    },
+  )
 
   async function loadProcessed() {
     try {
@@ -86,6 +114,38 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       await counter.storageSet(PROCESSED_MIDS_KEY, [...processed])
     } catch (e) {
       pushAutoReplyLog('warn', 'skip', '保存已处理消息失败', e)
+    }
+  }
+
+  async function savePending() {
+    try {
+      await counter.storageSet(PENDING_KEY, pending.value.slice(-MAX_PENDING))
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '保存积压消息失败', e)
+    }
+  }
+
+  async function loadPending() {
+    try {
+      const stored = await counter.storageGet<IncomingMsg[]>(PENDING_KEY, [])
+      if (Array.isArray(stored)) {
+        for (const m of stored.slice(-MAX_PENDING)) {
+          if (m?.mid && !processed.has(m.mid) && !pendingMids.has(m.mid)) {
+            pending.value.push(m)
+            pendingMids.add(m.mid)
+          }
+        }
+      }
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '读取积压消息失败', e)
+    }
+  }
+
+  async function loadRunning() {
+    try {
+      running.value = Boolean(await counter.storageGet<boolean>(RUNNING_KEY, false))
+    } catch (e) {
+      pushAutoReplyLog('warn', 'init', '读取自动回复运行状态失败', e)
     }
   }
 
@@ -122,7 +182,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     pushAutoReplyLog(
       'info',
       'received',
-      `收到消息 mid=${msg.mid} (bodyType=${msg.bodyType}, type=${msg.type})`,
+      `处理消息 mid=${msg.mid} (bodyType=${msg.bodyType}, type=${msg.type})`,
       {
         text: msg.text,
         fromUid: msg.fromUid,
@@ -273,7 +333,145 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
   }
 
-  const init = loadProcessed()
+  /** 把符合回复条件的消息加入队列；running 时立即处理，否则积压 */
+  function enqueue(msg: IncomingMsg, source: 'live' | 'backlog') {
+    if (processed.has(msg.mid) || pendingMids.has(msg.mid)) return
+    pendingMids.add(msg.mid)
+    pending.value.push(msg)
+    if (pending.value.length > MAX_PENDING) {
+      const dropped = pending.value.splice(0, pending.value.length - MAX_PENDING)
+      dropped.forEach((m) => pendingMids.delete(m.mid))
+    }
+    void savePending()
+    refreshAutoReplyToolbar()
+    if (!running.value) {
+      if (source === 'live') {
+        pushAutoReplyLog('info', 'batch', '已停止回复，消息加入积压队列', { mid: msg.mid })
+      }
+      return
+    }
+    void drain()
+  }
+
+  /** 串行处理队列，停止后在处理下一条前退出，保留剩余积压 */
+  async function drain() {
+    if (draining) return
+    draining = true
+    const selfUid = geek.msgBuilder?.config.userId ?? 0
+    try {
+      while (running.value && pending.value.length > 0) {
+        const msg = pending.value.shift()!
+        pendingMids.delete(msg.mid)
+        void savePending()
+        refreshAutoReplyToolbar()
+        if (processed.has(msg.mid)) continue
+        await markProcessed(msg.mid)
+        try {
+          await handle(msg, selfUid)
+        } catch (e) {
+          pushAutoReplyLog('error', 'error', '队列任务异常', { mid: msg.mid, error: String(e) })
+        }
+      }
+    } finally {
+      draining = false
+      refreshAutoReplyToolbar()
+    }
+  }
+
+  /** 扫描全部会话历史，补回我方最后一条消息之后未处理的 HR 消息 */
+  async function scanBacklog(): Promise<number> {
+    const selfUid = geek.msgBuilder?.config.userId ?? 0
+    let friendIds: number[]
+    try {
+      friendIds = await getGeekChatFriendIds()
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '获取会话列表失败', { error: String(e) })
+      return 0
+    }
+    pushAutoReplyLog('info', 'batch', `开始扫描会话补回积压，共 ${friendIds.length} 个会话`)
+
+    const friendsByUid = new Map<number, BossGeekFriend>()
+    for (let i = 0; i < friendIds.length && running.value; i += 150) {
+      try {
+        const list = await getGeekFriendList(friendIds.slice(i, i + 150))
+        list.forEach((f) => friendsByUid.set(Number(f.uid), f))
+      } catch (e) {
+        pushAutoReplyLog('warn', 'batch', '批量获取联系人信息失败', { error: String(e) })
+      }
+    }
+
+    let added = 0
+    for (const [uid, friend] of friendsByUid) {
+      if (!running.value) break
+      if (!friend.encryptBossId) continue
+      try {
+        const history = await getChatHistory(friend.encryptBossId, 30)
+        let lastSelfIndex = -1
+        for (let i = 0; i < history.length; i++) {
+          const m = history[i]
+          const fromUid = Number(m?.from?.uid ?? 0)
+          if (m?.received === false || (selfUid && fromUid === selfUid)) lastSelfIndex = i
+        }
+        for (let i = lastSelfIndex + 1; i < history.length; i++) {
+          const msg = toIncomingMsg(history[i])
+          if (!msg || msg.fromUid === selfUid) continue
+          if (!isPlainText(msg) && !isResumeRequest(msg)) continue
+          if (processed.has(msg.mid) || pendingMids.has(msg.mid)) continue
+          msg.securityId = msg.securityId || friend.securityId || ''
+          pendingMids.add(msg.mid)
+          pending.value.push(msg)
+          added++
+        }
+      } catch (e) {
+        pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
+      }
+    }
+    pushAutoReplyLog('info', 'batch', `历史补回扫描完成，新增 ${added} 条待处理消息`, {
+      pending: pending.value.length,
+    })
+    refreshAutoReplyToolbar()
+    return added
+  }
+
+  async function start() {
+    await init
+    if (running.value) return
+    running.value = true
+    try {
+      await counter.storageSet(RUNNING_KEY, true)
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '保存运行状态失败', e)
+    }
+    pushAutoReplyLog('info', 'batch', '开始批量回复消息', {
+      pending: pending.value.length,
+      aiReplyEnable: ctx.conf.formData.aiReply.enable,
+    })
+    refreshAutoReplyToolbar()
+    void scanBacklog().then(() => void drain())
+  }
+
+  function stop() {
+    running.value = false
+    void counter.storageSet(RUNNING_KEY, false).catch(() => {})
+    pushAutoReplyLog('info', 'batch', '已停止回复消息', {
+      pending: pending.value.length,
+    })
+    refreshAutoReplyToolbar()
+  }
+
+  init = Promise.all([loadProcessed(), loadPending(), loadRunning()]).then(() => {
+    refreshAutoReplyToolbar()
+    pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
+      href: location.href,
+      running: running.value,
+      pending: pending.value.length,
+      aiReplyEnable: ctx.conf.formData.aiReply.enable,
+      aiReplyModel: ctx.conf.formData.aiReply.model,
+      resumeEnable: ctx.conf.formData.resume.enable,
+      resumeId: ctx.conf.formData.resume.resumeId,
+      selfUid: geek.msgBuilder?.config.userId ?? 0,
+    })
+  })
 
   geek.onMessage = (protocol) => {
     const messages = protocol?.messages
@@ -289,31 +487,12 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           pushAutoReplyLog('info', 'skip', '忽略自己发送的消息', { mid: msg.mid })
           continue
         }
-        if (processed.has(msg.mid)) {
+        if (processed.has(msg.mid) || pendingMids.has(msg.mid)) {
           pushAutoReplyLog('info', 'skip', '重复消息，已忽略', { mid: msg.mid })
           continue
         }
-        // 同步加入内存集合，避免 MQTT 重连/重推导致重复回复；持久化写入串行到队列
-        processed.add(msg.mid)
-        queue = queue
-          .then(async () => {
-            await markProcessed(msg.mid)
-            await handle(msg, selfUid)
-          })
-          .catch((e) => {
-            pushAutoReplyLog('error', 'error', '队列任务异常', { mid: msg.mid, error: String(e) })
-          })
+        enqueue(msg, 'live')
       }
     })
   }
-
-  const conf = ctx.conf.formData
-  pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
-    href: location.href,
-    aiReplyEnable: conf.aiReply.enable,
-    aiReplyModel: conf.aiReply.model,
-    resumeEnable: conf.resume.enable,
-    resumeId: conf.resume.resumeId,
-    selfUid: geek.msgBuilder?.config.userId ?? 0,
-  })
 }

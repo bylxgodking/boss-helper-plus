@@ -391,3 +391,49 @@ export async function getGeekFriendList(friendIds: number[]): Promise<BossGeekFr
   if (res.code !== 0) throw new Error(`获取联系人信息失败:${res.message}`)
   return res.zpData?.result ?? []
 }
+
+/** 获取全部聊天会话的好友 uid 列表（按更新时间） */
+export async function getGeekChatFriendIds(): Promise<number[]> {
+  const res: {
+    code: number
+    message?: string
+    zpData?: { friendList?: { friendId?: number }[] }
+  } = await fetch('https://www.zhipin.com/wapi/zprelation/friend/geekFilterByLabel?labelId=0', {
+    credentials: 'include',
+    signal: AbortSignal.timeout(10_000),
+  }).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`获取会话列表失败:${res.message ?? res.code}`)
+  return (res.zpData?.friendList ?? [])
+    .map((f) => Number(f.friendId))
+    .filter((id) => Number.isSafeInteger(id) && id > 0)
+}
+
+export interface BossChatHistoryMessage {
+  mid: number
+  type: number
+  received?: boolean
+  from?: { uid?: number; name?: string }
+  to?: { uid?: number }
+  body?: { type?: number; text?: string }
+  securityId?: string
+}
+
+/** 拉取单个会话的历史消息（按 mid 升序，旧->新） */
+export async function getChatHistory(
+  bossId: string,
+  count = 30,
+): Promise<BossChatHistoryMessage[]> {
+  const url =
+    `https://www.zhipin.com/wapi/zpchat/geek/historyMsg?bossId=${encodeURIComponent(bossId)}` +
+    `&maxMsgId=0&c=${count}&page=1&src=0`
+  const res: {
+    code: number
+    message?: string
+    zpData?: { messages?: BossChatHistoryMessage[] }
+  } = await fetch(url, {
+    credentials: 'include',
+    signal: AbortSignal.timeout(10_000),
+  }).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`获取聊天历史失败:${res.message ?? res.code}`)
+  return res.zpData?.messages ?? []
+}

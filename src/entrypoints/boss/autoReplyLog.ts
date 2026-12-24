@@ -4,7 +4,14 @@ import { counter } from '@/message'
 import { logger } from '@/utils/logger'
 
 export type AutoReplyLogLevel = 'info' | 'warn' | 'error'
-export type AutoReplyLogAction = 'init' | 'received' | 'skip' | 'resume' | 'reply' | 'error'
+export type AutoReplyLogAction =
+  | 'init'
+  | 'received'
+  | 'skip'
+  | 'resume'
+  | 'reply'
+  | 'batch'
+  | 'error'
 
 export interface AutoReplyLogEntry {
   id: number
@@ -27,6 +34,42 @@ let persistTimer: ReturnType<typeof setTimeout> | undefined
 let panelHost: HTMLElement | null = null
 let panelBody: HTMLElement | null = null
 let panelVisible = false
+
+export interface AutoReplyToolbarState {
+  running: boolean
+  pending: number
+}
+
+let toolbarGetState: (() => AutoReplyToolbarState) | null = null
+let toolbarOnToggle: (() => void) | null = null
+
+/** 由自动回复控制器注册状态与启停回调，供右下角悬浮栏渲染按钮 */
+export function registerAutoReplyToolbar(
+  getState: () => AutoReplyToolbarState,
+  onToggle: () => void,
+) {
+  toolbarGetState = getState
+  toolbarOnToggle = onToggle
+  refreshAutoReplyToolbar()
+}
+
+export function refreshAutoReplyToolbar() {
+  if (!panelHost) return
+  const shadow = panelHost.shadowRoot
+  const runBtn = shadow?.getElementById('bh-ar-run')
+  const status = shadow?.getElementById('bh-ar-status')
+  if (!runBtn || !status || !toolbarGetState) return
+  const { running, pending } = toolbarGetState()
+  runBtn.textContent = running ? '停止回复消息' : '开始批量回复消息'
+  runBtn.className = running ? 'bh-ar-run running' : 'bh-ar-run'
+  status.textContent = running
+    ? pending > 0
+      ? `回复中 · 队列 ${pending}`
+      : '回复中'
+    : pending > 0
+      ? `已停止 · 积压 ${pending} 条`
+      : '已停止'
+}
 
 function formatTime(date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -91,6 +134,19 @@ export async function clearAutoReplyLogs() {
 const PANEL_STYLE = `
   :host { all: initial; }
   .bh-ar-root { font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e5e7eb; }
+  .bh-ar-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
+  }
+  .bh-ar-run {
+    border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
+    background: #16a34a; color: #fff; font-size: 12px; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .bh-ar-run.running { background: #dc2626; }
+  .bh-ar-status {
+    color: #e5e7eb; font-size: 11px; padding: 2px 6px; border-radius: 10px;
+    background: rgba(17,24,39,.85); box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
   .bh-ar-toggle {
     border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
     background: #2563eb; color: #fff; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
@@ -168,11 +224,18 @@ function ensurePanel() {
       </div>
       <div class="bh-ar-list" id="bh-ar-list"></div>
     </div>
-    <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
+    <div class="bh-ar-bar">
+      <span class="bh-ar-status" id="bh-ar-status">已停止</span>
+      <button type="button" class="bh-ar-run" id="bh-ar-run">开始批量回复消息</button>
+      <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
+    </div>
   `
   shadow.append(style, root)
   panelBody = shadow.getElementById('bh-ar-list')
   const panel = shadow.getElementById('bh-ar-panel')
+  shadow.getElementById('bh-ar-run')?.addEventListener('click', () => {
+    toolbarOnToggle?.()
+  })
   const toggle = shadow.getElementById('bh-ar-toggle')
   toggle?.addEventListener('click', () => {
     panelVisible = !panelVisible
@@ -188,6 +251,7 @@ function ensurePanel() {
   })
   ;(document.body || document.documentElement).appendChild(host)
   panelHost = host
+  refreshAutoReplyToolbar()
   if (panelVisible) renderPanel()
 }
 
