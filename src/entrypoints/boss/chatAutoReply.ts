@@ -812,11 +812,17 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     let aiSkip = false
     const startAt = Date.now()
     const controller = new AbortController()
+    let timeoutReject: ((reason: Error) => void) | null = null
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutReject = reject
+    })
     const abortTimer = setTimeout(() => {
-      controller.abort(new DOMException(`AI 回复超时（${AI_REPLY_TIMEOUT_MS}ms）`, 'TimeoutError'))
+      const err = new Error(`AI 回复超时（${AI_REPLY_TIMEOUT_MS}ms）`)
+      controller.abort(err)
+      timeoutReject?.(err)
     }, AI_REPLY_TIMEOUT_MS)
     try {
-      const content = await ctx.chatModel
+      const chatPromise = ctx.chatModel
         .chat(
           'reply',
           {
@@ -837,6 +843,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           },
         )
         .then((r) => r.text)
+      // 硬超时兜底：即使底层流/自定义 fetch 不响应 abort，也不让整条回复队列卡死
+      const content = await Promise.race([chatPromise, timeoutPromise])
       aiRaw = content
       const result = parseReplies(content)
       replies = result.replies.slice(0, MAX_REPLIES_PER_TURN)
@@ -1240,6 +1248,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           scheduleTurn(uid, unreplied)
           turns++
           msgCount += unreplied.length
+          // 逐会话串行处理；等待期间新来的实时消息会插到当前任务后面优先处理
+          if (running.value) await processing
         } catch (e) {
           pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
         }
