@@ -23,9 +23,56 @@ export interface AutoReplyLogEntry {
 }
 
 const STORAGE_KEY = 'local:auto-reply-logs'
+const STATS_VIEW_KEY = 'local:auto-reply-stats-view'
 const MAX_LOGS = 200
 const MAX_PANEL_LOGS = 60
 const PANEL_HOST_ID = 'bh-auto-reply-logs'
+
+export interface AutoReplyStats {
+  /** 剩余未回消息数 */
+  remaining: number
+  /** 今日已自动回复条数 */
+  replied: number
+  /** 最近刷新时间戳 */
+  updatedAt: number
+}
+
+export const autoReplyStats = ref<AutoReplyStats>({ remaining: 0, replied: 0, updatedAt: 0 })
+
+export function refreshAutoReplyStatsPanel() {
+  if (!panelHost) return
+  const el = panelHost.shadowRoot?.getElementById('bh-ar-stats')
+  if (!el) return
+  const s = autoReplyStats.value
+  const updated = s.updatedAt ? formatTime(new Date(s.updatedAt)) : '--:--:--'
+  el.textContent = `剩余未回 ${s.remaining} 条 · 已回 ${s.replied} 条 · 更新 ${updated}`
+}
+
+export function setAutoReplyStats(stats: Partial<AutoReplyStats>) {
+  autoReplyStats.value = { ...autoReplyStats.value, ...stats }
+  refreshAutoReplyStatsPanel()
+  void counter.storageSet(STATS_VIEW_KEY, autoReplyStats.value).catch(() => {})
+}
+
+export async function loadAutoReplyStats() {
+  try {
+    const stored = await counter.storageGet<AutoReplyStats>(STATS_VIEW_KEY, {
+      remaining: 0,
+      replied: 0,
+      updatedAt: 0,
+    })
+    if (stored && typeof stored === 'object') {
+      autoReplyStats.value = {
+        remaining: Number(stored.remaining) || 0,
+        replied: Number(stored.replied) || 0,
+        updatedAt: Number(stored.updatedAt) || 0,
+      }
+    }
+  } catch (e) {
+    logger.warn('自动回复统计: 读取失败', e)
+  }
+  refreshAutoReplyStatsPanel()
+}
 
 export const autoReplyLogs = ref<AutoReplyLogEntry[]>([])
 let nextId = 1
@@ -161,6 +208,10 @@ const PANEL_STYLE = `
     display: flex; align-items: center; justify-content: space-between;
     padding: 8px 10px; background: #1f2937; font-weight: 600;
   }
+  .bh-ar-stats {
+    padding: 6px 10px; background: #0f172a; color: #93c5fd;
+    font-size: 12px; border-bottom: 1px solid #1f2937;
+  }
   .bh-ar-actions { display: flex; gap: 6px; }
   .bh-ar-actions button {
     border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer;
@@ -223,6 +274,7 @@ function ensurePanel() {
           <button type="button" id="bh-ar-close">×</button>
         </div>
       </div>
+      <div class="bh-ar-stats" id="bh-ar-stats">剩余未回 0 条 · 已回 0 条</div>
       <div class="bh-ar-list" id="bh-ar-list"></div>
     </div>
     <div class="bh-ar-bar">
@@ -253,6 +305,7 @@ function ensurePanel() {
   ;(document.body || document.documentElement).appendChild(host)
   panelHost = host
   refreshAutoReplyToolbar()
+  refreshAutoReplyStatsPanel()
   if (panelVisible) renderPanel()
 }
 
@@ -297,4 +350,5 @@ export function mountAutoReplyLogPanel() {
       })
     }
   })
+  void loadAutoReplyStats()
 }

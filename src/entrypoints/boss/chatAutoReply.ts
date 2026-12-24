@@ -9,6 +9,7 @@ import {
   pushAutoReplyLog,
   refreshAutoReplyToolbar,
   registerAutoReplyToolbar,
+  setAutoReplyStats,
 } from './autoReplyLog'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
@@ -31,6 +32,8 @@ const MAX_REPLIES_PER_TURN = 3 // 单次最多回复条数
 const MAX_MSGS_PER_TURN = 8 // 单次带入 AI 的最大消息数
 const MAX_SCAN_CONVERSATIONS = 60 // 每批处理的会话数
 const AI_REPLY_TIMEOUT_MS = 30_000 // AI 生成回复超时时间，防止队列卡住
+const REPLY_STATS_KEY = 'local:auto-reply-stats'
+const STATS_REFRESH_MS = 60_000 // 顶部统计每 60 秒刷新一次
 const DUP_WINDOW_MS = 10_000 // 相同 HR 消息重复跳过窗口（仅短窗口）
 const MAX_HISTORY = 20 // 每会话保留的最近对话轮数
 const ATTACHED_FLAG = '__bhAutoReplyAttached'
@@ -236,6 +239,99 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
   let init: Promise<void>
+  let repliedToday = 0
+  let statsDate = ''
+  let statsRefreshing = false
+
+  function todayKey() {
+    const d = new Date()
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }
+
+  async function loadRepliedStats() {
+    try {
+      const stored = await counter.storageGet<{ date: string; replied: number }>(REPLY_STATS_KEY, {
+        date: todayKey(),
+        replied: 0,
+      })
+      statsDate = todayKey()
+      repliedToday = stored && stored.date === statsDate ? Number(stored.replied) || 0 : 0
+      setAutoReplyStats({ replied: repliedToday })
+    } catch (e) {
+      pushAutoReplyLog('warn', 'init', '读取自动回复统计失败', e)
+    }
+  }
+
+  async function saveRepliedStats() {
+    try {
+      await counter.storageSet(REPLY_STATS_KEY, {
+        date: statsDate || todayKey(),
+        replied: repliedToday,
+      })
+    } catch {
+      // ignore
+    }
+  }
+
+  function bumpReplied(n = 1) {
+    const today = todayKey()
+    if (statsDate !== today) {
+      statsDate = today
+      repliedToday = 0
+    }
+    repliedToday += n
+    void saveRepliedStats()
+    setAutoReplyStats({ replied: repliedToday })
+  }
+
+  function collectPageUnreadTotal(): number {
+    let total = 0
+    document.querySelectorAll('.user-list .friend-content .notice-badge').forEach((el) => {
+      const txt = (el.textContent || '').trim()
+      if (!txt) return
+      const n = parseInt(txt, 10)
+      total += Number.isFinite(n) && n > 0 ? n : 1
+    })
+    return total
+  }
+
+  /** 刷新顶部统计：剩余未回（未读消息数）与今日已回 */
+  async function refreshReplyStats() {
+    if (statsRefreshing) return
+    statsRefreshing = true
+    try {
+      let remaining = 0
+      const seen = new Set<string>()
+      try {
+        for (let page = 1; page <= 10; page++) {
+          const list = await getGeekChatInbox(page)
+          if (!Array.isArray(list) || !list.length) break
+          let newCount = 0
+          for (const it of list) {
+            const key = it?.encryptBossId
+              ? String(it.encryptBossId)
+              : it?.uid != null
+                ? `uid:${it.uid}`
+                : it?.friendId != null
+                  ? `uid:${it.friendId}`
+                  : ''
+            if (!key || seen.has(key)) continue
+            seen.add(key)
+            newCount++
+            remaining += Number(it?.unreadMsgCount ?? it?.unreadCount ?? 0) || 0
+          }
+          if (newCount === 0 || list.length < 100) break
+        }
+      } catch {
+        // 收件箱失败时用聊天页 DOM 未读徽标兜底
+      }
+      const domTotal = collectPageUnreadTotal()
+      if (remaining === 0 && domTotal > 0) remaining = domTotal
+      setAutoReplyStats({ remaining, replied: repliedToday, updatedAt: Date.now() })
+    } finally {
+      statsRefreshing = false
+    }
+  }
 
   function appendHistory(uid: number, role: ConvTurn['role'], text: string) {
     const list = historyByUid.get(uid) ?? []
@@ -679,6 +775,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       try {
         await sendText(uid, friend?.encryptBossId || '', reply)
         sent++
+        bumpReplied(1)
         appendHistory(uid, 'me', reply)
         pushAutoReplyLog('info', 'reply', `已发送自动回复：${reply}`, {
           uid,
@@ -1012,6 +1109,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       `未读扫描完成：目标 ${targets.length} 个，末条为我方 ${lastSelfCount}，HR-AI/自动 ${hrAutoCount}，拒绝 ${rejectCount}，无新消息 ${noUnreplied}，合并为 ${turns} 次回复（涉及 ${msgCount} 条消息）`,
     )
     refreshAutoReplyToolbar()
+    void refreshReplyStats()
     return turns
   }
 
@@ -1040,6 +1138,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       aiReplyEnable: ctx.conf.formData.aiReply.enable,
     })
     refreshAutoReplyToolbar()
+    void refreshReplyStats()
     flushPending()
     void scanBacklog()
   }
@@ -1054,29 +1153,37 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     refreshAutoReplyToolbar()
   }
 
-  init = Promise.all([loadProcessed(), loadPending(), loadRunning()]).then(() => {
-    refreshAutoReplyToolbar()
-    const selfUid = getSelfUid(geek)
-    pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
-      href: location.href,
-      running: running.value,
-      pending: pending.value.length,
-      aiReplyEnable: ctx.conf.formData.aiReply.enable,
-      aiReplyModel: ctx.conf.formData.aiReply.model,
-      resumeEnable: ctx.conf.formData.resume.enable,
-      resumeId: ctx.conf.formData.resume.resumeId,
-      selfUid,
-      rawPageUid: (window as any)._PAGE?.uid,
-      rawPageUserId: (window as any)._PAGE?.userId,
-    })
-    if (!selfUid) {
-      pushAutoReplyLog('warn', 'init', '未获取到自身 uid，无法过滤自己发送的消息')
-    }
-    if (running.value) {
-      flushPending()
-      void scanBacklog()
-    }
-  })
+  init = Promise.all([loadProcessed(), loadPending(), loadRunning(), loadRepliedStats()]).then(
+    () => {
+      refreshAutoReplyToolbar()
+      const selfUid = getSelfUid(geek)
+      pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
+        href: location.href,
+        running: running.value,
+        pending: pending.value.length,
+        aiReplyEnable: ctx.conf.formData.aiReply.enable,
+        aiReplyModel: ctx.conf.formData.aiReply.model,
+        resumeEnable: ctx.conf.formData.resume.enable,
+        resumeId: ctx.conf.formData.resume.resumeId,
+        selfUid,
+        rawPageUid: (window as any)._PAGE?.uid,
+        rawPageUserId: (window as any)._PAGE?.userId,
+      })
+      if (!selfUid) {
+        pushAutoReplyLog('warn', 'init', '未获取到自身 uid，无法过滤自己发送的消息')
+      }
+      void refreshReplyStats()
+      if (running.value) {
+        flushPending()
+        void scanBacklog()
+      }
+    },
+  )
+
+  // 顶部统计每 60 秒刷新一次（剩余未回 / 今日已回）
+  setInterval(() => {
+    void refreshReplyStats()
+  }, STATS_REFRESH_MS)
 
   // 定时补扫未读，覆盖 MQTT 离线/多端产生的未读消息（按 mid 幂等，不会重复回复）
   setInterval(() => {

@@ -1,16 +1,32 @@
 <script lang="ts" setup>
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, onUnmounted } from 'vue'
 
 import {
   autoReplyLogs,
+  autoReplyStats,
   clearAutoReplyLogs,
   loadAutoReplyLogs,
+  loadAutoReplyStats,
 } from '@/entrypoints/boss/autoReplyLog'
 
 const entries = computed(() => [...autoReplyLogs.value].reverse())
+const stats = computed(() => autoReplyStats.value)
+const statsTime = computed(() => {
+  const t = autoReplyStats.value.updatedAt
+  if (!t) return '--:--:--'
+  const d = new Date(t)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+})
 
+let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   void loadAutoReplyLogs()
+  void loadAutoReplyStats()
+  timer = setInterval(() => void loadAutoReplyStats(), 60_000)
+})
+onUnmounted(() => {
+  if (timer) clearInterval(timer)
 })
 </script>
 
@@ -19,6 +35,9 @@ onMounted(() => {
     <div class="bh-ar-tab-head">
       <span>自动回复日志（最近 {{ entries.length }} 条，最多保留 200 条）</span>
       <button type="button" class="bh-ar-tab-clear" @click="clearAutoReplyLogs">清空</button>
+    </div>
+    <div class="bh-ar-tab-stats">
+      剩余未回 {{ stats.remaining }} 条 · 已回 {{ stats.replied }} 条 · 更新 {{ statsTime }}
     </div>
     <div v-if="!entries.length" class="bh-ar-tab-empty">暂无自动回复日志</div>
     <div v-else class="bh-ar-tab-list">
@@ -46,6 +65,11 @@ onMounted(() => {
   padding: 6px 10px;
   font-weight: 600;
   background: var(--ui-bg-muted, #f3f4f6);
+}
+.bh-ar-tab-stats {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--ui-border, #e5e7eb);
+  color: var(--ui-primary, #2563eb);
 }
 .bh-ar-tab-clear {
   border: 0;
