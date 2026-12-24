@@ -288,7 +288,34 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let mqttDisconnectCount = 0
   let mqttDisconnectWindowStart = 0
   const dupSkipLogged = new Set<string>()
-  let activeTask: { uid: number; msgs: IncomingMsg[]; startedAt: number } | null = null
+  let activeTask: {
+    uid: number
+    msgs: IncomingMsg[]
+    startedAt: number
+    stage: string
+    stageAt: number
+  } | null = null
+
+  function setTaskStage(stage: string) {
+    if (activeTask) {
+      activeTask.stage = stage
+      activeTask.stageAt = Date.now()
+    }
+  }
+
+  async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<T>((resolve) => {
+          timer = setTimeout(() => resolve(fallback), ms)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
   const turnBufferedAt = new Map<number, number>()
 
   function todayKey() {
@@ -648,6 +675,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       })
     }
     if (!msgs.length) return true
+    setTaskStage('getFriend')
     const friend = await getFriend(uid)
     const securityId = msgs.find((m) => m.securityId)?.securityId || friend?.securityId || ''
     pushAutoReplyLog('info', 'received', `合并处理 ${msgs.length} 条消息 (uid=${uid})`, {
@@ -783,7 +811,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const priorHistory = formatHistory(uid)
     for (const m of plainMsgs) appendHistory(uid, 'hr', m.text)
 
-    const jobInfo = await ensureJobInfo(uid, friend)
+    setTaskStage('ensureJobInfo')
+    const jobInfo = await withTimeout(ensureJobInfo(uid, friend), 6000, jobInfoByUid.get(uid))
     // 岗位名必须来自会话岗位卡片/BossData，不能用 HR 的职称（friend.title 是对方身份）
     const jobName = jobInfo?.title || '未知岗位'
     const jobData = {
@@ -856,6 +885,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     let aiRaw = ''
     let aiFormat = ''
     let aiSkip = false
+    setTaskStage('ai')
     const startAt = Date.now()
     const controller = new AbortController()
     let timeoutReject: ((reason: Error) => void) | null = null
@@ -967,6 +997,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         },
       )
     }
+    setTaskStage('send')
     let sent = 0
     for (const reply of replies) {
       if (!running.value) {
@@ -1019,7 +1050,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   /** 将一次对话加入串行处理链；若已停止则放回积压队列 */
   function scheduleTurn(uid: number, msgs: IncomingMsg[]) {
-    const task = { uid, msgs, startedAt: Date.now() }
+    const task = { uid, msgs, startedAt: Date.now(), stage: 'queued', stageAt: Date.now() }
     processing = processing
       .then(async () => {
         activeTask = task
@@ -1429,14 +1460,16 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         flushTurn(uid)
       }
     }
-    if (activeTask && now - activeTask.startedAt > 90_000) {
+    if (activeTask && now - activeTask.stageAt > 60_000) {
       const stuck = activeTask
       activeTask = null
       processing = Promise.resolve()
       stuck.msgs.forEach((m) => seenMids.delete(m.mid))
-      pushAutoReplyLog('error', 'error', '处理队列卡住超过90秒，已重置队列', {
+      pushAutoReplyLog('error', 'error', '处理队列卡住超过60秒，已重置队列', {
         uid: stuck.uid,
         mids: stuck.msgs.map((m) => m.mid),
+        stage: stuck.stage,
+        elapsedMs: now - stuck.startedAt,
       })
     }
   }, 5000)
