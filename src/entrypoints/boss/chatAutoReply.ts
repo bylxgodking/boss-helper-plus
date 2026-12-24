@@ -1,7 +1,7 @@
 import { counter } from '@/message'
 import { parseGptJson } from '@/utils/ai'
-import { logger } from '@/utils/logger'
 
+import { mountAutoReplyLogPanel, pushAutoReplyLog } from './autoReplyLog'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
 import { acceptResumeRequest, getGeekFriendList } from './requests'
@@ -9,6 +9,7 @@ import type { BossGeekFriend } from './requests'
 
 const PROCESSED_MIDS_KEY = 'local:ai-reply-mids'
 const MAX_PROCESSED_MIDS = 500
+const ATTACHED_FLAG = '__bhAutoReplyAttached'
 
 interface IncomingMsg {
   mid: string
@@ -25,10 +26,10 @@ function msgText(body: any): string {
   return ''
 }
 
-function toIncomingMsg(raw: any, selfUid: number): IncomingMsg | null {
+function toIncomingMsg(raw: any): IncomingMsg | null {
   const mid = String(raw?.mid ?? '')
   const fromUid = Number(raw?.from?.uid ?? 0)
-  if (!mid || !fromUid || fromUid === selfUid) return null
+  if (!mid || !fromUid) return null
   return {
     mid,
     fromUid,
@@ -56,16 +57,21 @@ function isPlainText(msg: IncomingMsg): boolean {
 }
 
 export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager) {
+  if ((geek as any)[ATTACHED_FLAG]) return
+  ;(geek as any)[ATTACHED_FLAG] = true
+
   const processed = new Set<string>()
   let queue: Promise<void> = Promise.resolve()
   const friends = new Map<number, BossGeekFriend>()
+
+  mountAutoReplyLogPanel()
 
   async function loadProcessed() {
     try {
       const stored = await counter.storageGet<string[]>(PROCESSED_MIDS_KEY, [])
       if (Array.isArray(stored)) stored.forEach((mid) => processed.add(mid))
     } catch (e) {
-      logger.warn('自动回复: 读取已处理消息失败', e)
+      pushAutoReplyLog('warn', 'init', '读取已处理消息失败', e)
     }
   }
 
@@ -79,7 +85,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     try {
       await counter.storageSet(PROCESSED_MIDS_KEY, [...processed])
     } catch (e) {
-      logger.warn('自动回复: 保存已处理消息失败', e)
+      pushAutoReplyLog('warn', 'skip', '保存已处理消息失败', e)
     }
   }
 
@@ -91,7 +97,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       if (friend) friends.set(uid, friend)
       return friend
     } catch (e) {
-      logger.warn('自动回复: 获取联系人信息失败', { uid, e })
+      pushAutoReplyLog('warn', 'init', '获取联系人信息失败', { uid, error: String(e) })
       return undefined
     }
   }
@@ -109,15 +115,38 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
   }
 
-  async function handle(msg: IncomingMsg) {
+  async function handle(msg: IncomingMsg, selfUid: number) {
     const conf = ctx.conf.formData
     const friend = await getFriend(msg.fromUid)
     const securityId = msg.securityId || friend?.securityId || ''
+    pushAutoReplyLog(
+      'info',
+      'received',
+      `收到消息 mid=${msg.mid} (bodyType=${msg.bodyType}, type=${msg.type})`,
+      {
+        text: msg.text,
+        fromUid: msg.fromUid,
+        selfUid,
+        securityId: securityId ? '已获取' : '缺失',
+        friend: friend
+          ? { name: friend.name, title: friend.title, brandName: friend.brandName }
+          : null,
+      },
+    )
 
     // 1) HR 索要简历：同意并发送用户所选附件简历
-    if (conf.resume.enable && conf.resume.resumeId && isResumeRequest(msg)) {
-      if (!securityId) {
-        logger.warn('自动发送简历: 缺少 securityId，跳过', { mid: msg.mid, uid: msg.fromUid })
+    if (isResumeRequest(msg)) {
+      if (!conf.resume.enable || !conf.resume.resumeId) {
+        pushAutoReplyLog('warn', 'skip', 'HR 索要附件简历，但未启用自动发简历或未选择简历', {
+          mid: msg.mid,
+          resumeEnable: conf.resume.enable,
+          resumeId: conf.resume.resumeId,
+        })
+      } else if (!securityId) {
+        pushAutoReplyLog('warn', 'skip', 'HR 索要附件简历，但缺少 securityId，跳过', {
+          mid: msg.mid,
+          uid: msg.fromUid,
+        })
       } else {
         try {
           await acceptResumeRequest({
@@ -125,21 +154,41 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
             mid: msg.mid,
             encryptResumeId: conf.resume.resumeId,
           })
-          logger.info('自动发送简历: 已同意并发送', {
+          pushAutoReplyLog('info', 'resume', `已同意并发送附件简历：${conf.resume.resumeName}`, {
             mid: msg.mid,
-            resumeName: conf.resume.resumeName,
+            resumeId: conf.resume.resumeId,
           })
         } catch (e) {
-          logger.error('自动发送简历: 发送失败', e)
+          pushAutoReplyLog('error', 'resume', '自动发送简历失败', {
+            mid: msg.mid,
+            error: String(e),
+          })
         }
       }
       return
     }
 
     // 2) AI 自动回复 HR 文本消息
-    if (!conf.aiReply.enable || !isPlainText(msg)) return
+    if (!conf.aiReply.enable) {
+      pushAutoReplyLog('info', 'skip', '自动回复未启用（请在配置中开启 AI 自动回复）', {
+        mid: msg.mid,
+      })
+      return
+    }
+    if (!isPlainText(msg)) {
+      pushAutoReplyLog('info', 'skip', '非人工文本消息，跳过回复', {
+        mid: msg.mid,
+        bodyType: msg.bodyType,
+        type: msg.type,
+        text: msg.text,
+      })
+      return
+    }
     if (!ctx.chatModel.createAgent(conf.aiReply, 'reply', { json: true })) {
-      logger.warn('自动回复: AI 回复模型未配置')
+      pushAutoReplyLog('warn', 'skip', 'AI 回复模型未配置或模型数据未加载，跳过回复', {
+        mid: msg.mid,
+        model: conf.aiReply.model,
+      })
       return
     }
 
@@ -176,6 +225,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const fallback = '您好，收到您的消息，我这边会尽快与您沟通，感谢～'
     let reply = ''
     let reason = ''
+    let aiRaw = ''
     try {
       const content = await ctx.chatModel
         .chat(
@@ -192,21 +242,34 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           { disableMessages: true },
         )
         .then((r) => r.text)
+      aiRaw = content
       const result = parseGptJson<{ reply?: string; reason?: string }>(content)
       reply = result?.reply?.trim() || ''
       reason = result?.reason ?? ''
     } catch (e) {
-      logger.error('自动回复: 生成回复失败，改用兜底回复', e)
+      pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，改用兜底话术', {
+        mid: msg.mid,
+        error: String(e),
+      })
     }
     if (!reply) {
       reply = fallback
       reason = 'AI 未返回有效回复，使用兜底话术'
+      pushAutoReplyLog('warn', 'reply', 'AI 未返回有效回复，使用兜底话术', {
+        mid: msg.mid,
+        aiRaw,
+      })
+    } else {
+      pushAutoReplyLog('info', 'reply', `AI 已生成回复：${reply}`, { mid: msg.mid, reason })
     }
     try {
       await sendText(msg.fromUid, friend?.encryptBossId || '', reply)
-      logger.info('自动回复: 已发送', { mid: msg.mid, reason })
+      pushAutoReplyLog('info', 'reply', `已发送自动回复：${reply}`, { mid: msg.mid, reason })
     } catch (e) {
-      logger.error('自动回复: 发送失败', e)
+      pushAutoReplyLog('error', 'reply', '自动回复发送失败', {
+        mid: msg.mid,
+        error: String(e),
+      })
     }
   }
 
@@ -217,23 +280,40 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     if (!Array.isArray(messages)) return
     const selfUid = geek.msgBuilder?.config.userId ?? 0
     const incoming = messages
-      .map((raw: any) => toIncomingMsg(raw, selfUid))
+      .map((raw: any) => toIncomingMsg(raw))
       .filter((m: IncomingMsg | null): m is IncomingMsg => m !== null)
     if (!incoming.length) return
     void init.then(() => {
       for (const msg of incoming) {
-        if (processed.has(msg.mid)) continue
+        if (msg.fromUid === selfUid) {
+          pushAutoReplyLog('info', 'skip', '忽略自己发送的消息', { mid: msg.mid })
+          continue
+        }
+        if (processed.has(msg.mid)) {
+          pushAutoReplyLog('info', 'skip', '重复消息，已忽略', { mid: msg.mid })
+          continue
+        }
         // 同步加入内存集合，避免 MQTT 重连/重推导致重复回复；持久化写入串行到队列
         processed.add(msg.mid)
         queue = queue
           .then(async () => {
             await markProcessed(msg.mid)
-            await handle(msg)
+            await handle(msg, selfUid)
           })
           .catch((e) => {
-            logger.error('自动回复: 队列任务异常', e)
+            pushAutoReplyLog('error', 'error', '队列任务异常', { mid: msg.mid, error: String(e) })
           })
       }
     })
   }
+
+  const conf = ctx.conf.formData
+  pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
+    href: location.href,
+    aiReplyEnable: conf.aiReply.enable,
+    aiReplyModel: conf.aiReply.model,
+    resumeEnable: conf.resume.enable,
+    resumeId: conf.resume.resumeId,
+    selfUid: geek.msgBuilder?.config.userId ?? 0,
+  })
 }

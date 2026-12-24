@@ -1,0 +1,235 @@
+import { ref } from 'vue'
+
+import { counter } from '@/message'
+import { logger } from '@/utils/logger'
+
+export type AutoReplyLogLevel = 'info' | 'warn' | 'error'
+export type AutoReplyLogAction = 'init' | 'received' | 'skip' | 'resume' | 'reply' | 'error'
+
+export interface AutoReplyLogEntry {
+  id: number
+  time: string
+  level: AutoReplyLogLevel
+  action: AutoReplyLogAction
+  message: string
+  detail?: string
+}
+
+const STORAGE_KEY = 'local:auto-reply-logs'
+const MAX_LOGS = 200
+const MAX_PANEL_LOGS = 60
+const PANEL_HOST_ID = 'bh-auto-reply-logs'
+
+export const autoReplyLogs = ref<AutoReplyLogEntry[]>([])
+let nextId = 1
+let loadPromise: Promise<void> | null = null
+let persistTimer: ReturnType<typeof setTimeout> | undefined
+let panelHost: HTMLElement | null = null
+let panelBody: HTMLElement | null = null
+let panelVisible = false
+
+function formatTime(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function stringifyDetail(detail?: unknown): string | undefined {
+  if (detail == null) return undefined
+  if (typeof detail === 'string') return detail.slice(0, 1200)
+  try {
+    const text = JSON.stringify(detail, (_k, v) =>
+      typeof v === 'bigint' ? `${v}n` : typeof v === 'function' ? '[Function]' : v,
+    )
+    if (!text) return undefined
+    return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+  } catch {
+    return Object.prototype.toString.call(detail)
+  }
+}
+
+function schedulePersist() {
+  if (persistTimer) clearTimeout(persistTimer)
+  persistTimer = setTimeout(() => {
+    persistTimer = undefined
+    void counter.storageSet(STORAGE_KEY, [...autoReplyLogs.value]).catch((e) => {
+      logger.warn('自动回复日志: 保存失败', e)
+    })
+  }, 300)
+}
+
+export async function loadAutoReplyLogs() {
+  if (!loadPromise) {
+    loadPromise = (async () => {
+      try {
+        const stored = await counter.storageGet<AutoReplyLogEntry[]>(STORAGE_KEY, [])
+        if (Array.isArray(stored)) {
+          autoReplyLogs.value = stored.slice(-MAX_LOGS)
+          nextId = Math.max(0, ...stored.map((e) => Number(e.id) || 0)) + 1
+        }
+      } catch (e) {
+        logger.warn('自动回复日志: 读取失败', e)
+      }
+    })()
+  }
+  return loadPromise
+}
+
+export async function clearAutoReplyLogs() {
+  if (persistTimer) {
+    clearTimeout(persistTimer)
+    persistTimer = undefined
+  }
+  autoReplyLogs.value = []
+  try {
+    await counter.storageSet(STORAGE_KEY, [])
+  } catch (e) {
+    logger.warn('自动回复日志: 清空失败', e)
+  }
+  renderPanel()
+}
+
+const PANEL_STYLE = `
+  :host { all: initial; }
+  .bh-ar-root { font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e5e7eb; }
+  .bh-ar-toggle {
+    border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
+    background: #2563eb; color: #fff; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .bh-ar-panel {
+    width: 420px; max-width: calc(100vw - 24px); margin-bottom: 8px;
+    background: #111827; border: 1px solid #374151; border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35); overflow: hidden;
+  }
+  .bh-ar-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; background: #1f2937; font-weight: 600;
+  }
+  .bh-ar-actions { display: flex; gap: 6px; }
+  .bh-ar-actions button {
+    border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer;
+    background: #374151; color: #e5e7eb; font-size: 12px;
+  }
+  .bh-ar-list { max-height: 360px; overflow-y: auto; padding: 6px 8px; }
+  .bh-ar-item { padding: 4px 0; border-bottom: 1px solid #1f2937; word-break: break-all; }
+  .bh-ar-item:last-child { border-bottom: 0; }
+  .bh-ar-meta { color: #9ca3af; font-size: 11px; }
+  .bh-ar-msg { margin-top: 2px; }
+  .bh-ar-detail { margin-top: 2px; color: #9ca3af; font-size: 11px; white-space: pre-wrap; }
+  .bh-ar-info .bh-ar-msg { color: #e5e7eb; }
+  .bh-ar-warn .bh-ar-msg { color: #fbbf24; }
+  .bh-ar-error .bh-ar-msg { color: #f87171; }
+  .bh-ar-empty { color: #9ca3af; padding: 12px 0; text-align: center; }
+`
+
+function renderPanel() {
+  if (!panelBody) return
+  const entries = autoReplyLogs.value.slice(-MAX_PANEL_LOGS).reverse()
+  panelBody.innerHTML =
+    entries.length === 0
+      ? '<div class="bh-ar-empty">暂无自动回复日志</div>'
+      : entries
+          .map((e) => {
+            const esc = (s: string) =>
+              s.replace(
+                /[&<>"]/g,
+                (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
+              )
+            return `<div class="bh-ar-item bh-ar-${e.level}">
+              <div class="bh-ar-meta">${esc(e.time)} · ${esc(e.action)}</div>
+              <div class="bh-ar-msg">${esc(e.message)}</div>
+              ${e.detail ? `<div class="bh-ar-detail">${esc(e.detail)}</div>` : ''}
+            </div>`
+          })
+          .join('')
+}
+
+function ensurePanel() {
+  if (panelHost?.isConnected) return
+  const existing = document.getElementById(PANEL_HOST_ID)
+  if (existing) existing.remove()
+
+  const host = document.createElement('div')
+  host.id = PANEL_HOST_ID
+  host.style.cssText =
+    'position:fixed;right:12px;bottom:12px;z-index:2147483000;pointer-events:auto;'
+  const shadow = host.attachShadow({ mode: 'open' })
+  const style = document.createElement('style')
+  style.textContent = PANEL_STYLE
+  const root = document.createElement('div')
+  root.className = 'bh-ar-root'
+  root.innerHTML = `
+    <div class="bh-ar-panel" id="bh-ar-panel" style="display:none">
+      <div class="bh-ar-head">
+        <span>自动回复日志</span>
+        <div class="bh-ar-actions">
+          <button type="button" id="bh-ar-clear">清空</button>
+          <button type="button" id="bh-ar-close">×</button>
+        </div>
+      </div>
+      <div class="bh-ar-list" id="bh-ar-list"></div>
+    </div>
+    <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
+  `
+  shadow.append(style, root)
+  panelBody = shadow.getElementById('bh-ar-list')
+  const panel = shadow.getElementById('bh-ar-panel')
+  const toggle = shadow.getElementById('bh-ar-toggle')
+  toggle?.addEventListener('click', () => {
+    panelVisible = !panelVisible
+    if (panel) panel.style.display = panelVisible ? 'block' : 'none'
+    if (panelVisible) renderPanel()
+  })
+  shadow.getElementById('bh-ar-close')?.addEventListener('click', () => {
+    panelVisible = false
+    if (panel) panel.style.display = 'none'
+  })
+  shadow.getElementById('bh-ar-clear')?.addEventListener('click', () => {
+    void clearAutoReplyLogs()
+  })
+  ;(document.body || document.documentElement).appendChild(host)
+  panelHost = host
+  if (panelVisible) renderPanel()
+}
+
+export function pushAutoReplyLog(
+  level: AutoReplyLogLevel,
+  action: AutoReplyLogAction,
+  message: string,
+  detail?: unknown,
+) {
+  const entry: AutoReplyLogEntry = {
+    id: nextId++,
+    time: formatTime(),
+    level,
+    action,
+    message,
+    detail: stringifyDetail(detail),
+  }
+  autoReplyLogs.value.push(entry)
+  if (autoReplyLogs.value.length > MAX_LOGS) {
+    autoReplyLogs.value.splice(0, autoReplyLogs.value.length - MAX_LOGS)
+  }
+  schedulePersist()
+  const logDetail = entry.detail ? { detail: entry.detail } : undefined
+  const prefix = `[自动回复:${action}] ${message}`
+  if (level === 'error') logger.error(prefix, logDetail)
+  else if (level === 'warn') logger.warn(prefix, logDetail)
+  else logger.info(prefix, logDetail)
+
+  if (document.body) {
+    ensurePanel()
+    if (panelVisible) renderPanel()
+  }
+}
+
+export function mountAutoReplyLogPanel() {
+  void loadAutoReplyLogs().then(() => {
+    if (document.body) ensurePanel()
+    else document.addEventListener('DOMContentLoaded', () => ensurePanel(), { once: true })
+    if (autoReplyLogs.value.length) {
+      pushAutoReplyLog('info', 'init', '已恢复历史自动回复日志', {
+        count: autoReplyLogs.value.length,
+      })
+    }
+  })
+}

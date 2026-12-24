@@ -284,9 +284,16 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
       BossHelperCtx.instance = null
     }
 
-    const elm = await elmGetter.get(
-      '.job-search-wrapper,.job-recommend-main,.page-jobs .page-jobs-main',
-    )
+    let elm: HTMLElement
+    try {
+      elm = await elmGetter.get(
+        '.job-search-wrapper,.job-recommend-main,.page-jobs .page-jobs-main',
+      )
+    } catch (e) {
+      // 聊天页等非职位列表页没有职位面板容器，此时只保留自动回复监听
+      logger.info('非职位列表页，跳过职位面板挂载', e)
+      return
+    }
 
     const appElement = document.createElement('boss-helper-job')
     BossHelperCtx.instance = appElement
@@ -301,7 +308,7 @@ export class BossHelperCtx extends HelperContext<BossHelperCtx, BoosJobData, {}>
 
     this.initNetConf()
     const contentElm = elm.querySelector<HTMLDivElement>('.recommend-result-inner')
-    this.geek = new GeekChatClientManager()
+    if (!this.geek) this.geek = new GeekChatClientManager()
     attachAutoReply(this, this.geek)
 
     watch(
@@ -509,6 +516,14 @@ export default defineUnlistedScript(async () => {
 
   initCounter()
   const bossHelpCtx = await BossHelperCtx.new()
+
+  // 自动回复不依赖职位列表页 DOM：先加载配置与模型，再挂载 MQTT 消息监听
+  await Promise.all([bossHelpCtx.conf.confInit(), bossHelpCtx.models.initModel()])
+  bossHelpCtx.geek = new GeekChatClientManager()
+  attachAutoReply(bossHelpCtx, bossHelpCtx.geek)
+  void bossHelpCtx.geek.connect().catch((e) => {
+    logger.error('自动回复: MQTT 初始连接失败', e)
+  })
 
   bossHelpCtx.rootVue.$router.afterHooks.push(
     (to: {

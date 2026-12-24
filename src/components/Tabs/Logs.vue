@@ -1,5 +1,8 @@
 <script lang="tsx" setup>
 import { DevLoggerUI } from 'devlog-ui'
+
+import AutoReplyLogs from './AutoReplyLogs.vue'
+
 const logsRef = useTemplateRef('logsRef')
 onMounted(() => {
   if (logsRef.value) {
@@ -9,5 +12,8 @@ onMounted(() => {
 </script>
 
 <template>
-  <div ref="logsRef"></div>
+  <div>
+    <AutoReplyLogs />
+    <div ref="logsRef"></div>
+  </div>
 </template>
