@@ -15,9 +15,16 @@ export class GeekChatClientManager {
   private connecting?: Promise<void>
   private reconnectTimer?: ReturnType<typeof setTimeout>
   private retryDelay = 1000
+  private connectedAt = 0
 
   private scheduleReconnect() {
     if (this.reconnectTimer) return
+    // 连接稳定 15s 以上才重置退避；反复闪断时逐步加大重连间隔，避免 1 秒一次无限重连
+    if (this.connectedAt && Date.now() - this.connectedAt >= 15_000) {
+      this.retryDelay = 1000
+    }
+    const delayMs = this.retryDelay
+    this.retryDelay = Math.min(this.retryDelay * 2, 30_000)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined
       void this.connect().catch((error) => {
@@ -25,8 +32,7 @@ export class GeekChatClientManager {
         this.onStatus?.('reconnect-failed', error)
         this.scheduleReconnect()
       })
-    }, this.retryDelay)
-    this.retryDelay = Math.min(this.retryDelay * 2, 30000)
+    }, delayMs)
   }
 
   constructor() {}
@@ -42,7 +48,6 @@ export class GeekChatClientManager {
     this.connecting = this.initConnection()
     try {
       await this.connecting
-      this.retryDelay = 1000
     } catch (error) {
       this.scheduleReconnect()
       throw error
@@ -112,7 +117,8 @@ export class GeekChatClientManager {
 
     this.client = client
     client.on('connect', () => {
-      this.onStatus?.('connect')
+      this.connectedAt = Date.now()
+      this.onStatus?.('connect', { retryDelayMs: this.retryDelay })
       try {
         const cookie = document.cookie
           .split(';')
@@ -180,18 +186,23 @@ export class GeekChatClientManager {
     })
     client.on('close', () => {
       logger.warn('消息发送ws: MQTT 连接关闭')
+      if (this.client !== client) return
       this.onStatus?.('close')
-      if (this.client === client) this.scheduleReconnect()
+      this.scheduleReconnect()
     })
     client.on('offline', () => {
       logger.warn('消息发送ws: MQTT 离线')
-      this.onStatus?.('offline')
+      if (this.client === client) this.onStatus?.('offline')
     })
     client.on('error', (error) => {
       logger.error('消息发送ws: MQTT 错误', error)
+      if (this.client !== client) {
+        client.end(true)
+        return
+      }
       this.onStatus?.('error', error)
       client.end(true)
-      if (this.client === client) this.scheduleReconnect()
+      this.scheduleReconnect()
     })
     client.on('reconnect', () => logger.info('消息发送ws: MQTT 正在重连'))
     await new Promise<void>((resolve, reject) => {

@@ -283,6 +283,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let statsDate = ''
   let statsRefreshing = false
   let consecutiveSendFailures = 0
+  let lastMqttDisconnectLogAt = 0
+  let mqttDisconnectCount = 0
+  let mqttDisconnectWindowStart = 0
+  const dupSkipLogged = new Set<string>()
 
   function todayKey() {
     const d = new Date()
@@ -500,15 +504,43 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   )
 
   geek.onStatus = (event, detail) => {
+    const now = Date.now()
     if (event === 'connect') {
       consecutiveSendFailures = 0
-      pushAutoReplyLog('info', 'batch', 'MQTT 已连接')
+      // 稳定连接时补记一条；反复闪断期间不刷屏
+      if (lastMqttDisconnectLogAt && now - lastMqttDisconnectLogAt > 60_000) {
+        pushAutoReplyLog('info', 'batch', 'MQTT 已连接')
+      }
     } else if (event === 'close' || event === 'offline') {
-      pushAutoReplyLog('warn', 'batch', 'MQTT 连接断开，正在重连')
-    } else if (event === 'error') {
-      pushAutoReplyLog('error', 'batch', 'MQTT 错误', { error: describeApiError(detail) })
-    } else if (event === 'reconnect-failed') {
-      pushAutoReplyLog('error', 'batch', 'MQTT 重连失败', { error: describeApiError(detail) })
+      if (mqttDisconnectWindowStart && now - mqttDisconnectWindowStart > 60_000) {
+        mqttDisconnectCount = 0
+        mqttDisconnectWindowStart = now
+      } else if (!mqttDisconnectWindowStart) {
+        mqttDisconnectWindowStart = now
+      }
+      mqttDisconnectCount++
+      if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
+        lastMqttDisconnectLogAt = now
+        pushAutoReplyLog('warn', 'batch', 'MQTT 连接断开，正在按退避重连', {
+          count: mqttDisconnectCount,
+        })
+      }
+      if (running.value && mqttDisconnectCount >= 5) {
+        pushAutoReplyLog(
+          'error',
+          'batch',
+          'MQTT 连续断开多次，已自动停止自动回复（可能被平台限制或风控，请稍后重试）',
+          { count: mqttDisconnectCount },
+        )
+        stop()
+      }
+    } else if (event === 'error' || event === 'reconnect-failed') {
+      if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
+        lastMqttDisconnectLogAt = now
+        pushAutoReplyLog('error', 'batch', event === 'error' ? 'MQTT 错误' : 'MQTT 重连失败', {
+          error: describeApiError(detail),
+        })
+      }
     }
   }
 
@@ -945,6 +977,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         await sendText(uid, friend?.encryptBossId || '', reply)
         sent++
         consecutiveSendFailures = 0
+        mqttDisconnectCount = 0
+        mqttDisconnectWindowStart = 0
         bumpReplied(1)
         appendHistory(uid, 'me', reply)
         pushAutoReplyLog('info', 'reply', `已发送自动回复：${reply}`, {
@@ -1392,7 +1426,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           continue
         }
         if (processed.has(msg.mid) || seenMids.has(msg.mid)) {
-          pushAutoReplyLog('info', 'skip', '重复消息，已忽略', { mid: msg.mid })
+          if (!dupSkipLogged.has(msg.mid)) {
+            if (dupSkipLogged.size > 1000) dupSkipLogged.clear()
+            dupSkipLogged.add(msg.mid)
+            pushAutoReplyLog('info', 'skip', '重复消息，已忽略', { mid: msg.mid })
+          }
           continue
         }
         enqueue(msg, 'live')
