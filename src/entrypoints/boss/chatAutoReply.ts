@@ -172,6 +172,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         labels: [],
       },
     }
+    // HR 文本消息一律回复，前提条件只用于指导回复内容，不决定是否回复
+    const fallback = '您好，收到您的消息，我这边会尽快与您沟通，感谢～'
+    let reply = ''
+    let reason = ''
     try {
       const content = await ctx.chatModel
         .chat(
@@ -188,15 +192,21 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           { disableMessages: true },
         )
         .then((r) => r.text)
-      const result = parseGptJson<{ reply?: string; skip?: boolean; reason?: string }>(content)
-      if (result?.skip || !result?.reply?.trim()) {
-        logger.info('自动回复: 跳过', { mid: msg.mid, reason: result?.reason ?? '无回复内容' })
-        return
-      }
-      await sendText(msg.fromUid, friend?.encryptBossId || '', result.reply.trim())
-      logger.info('自动回复: 已发送', { mid: msg.mid, reason: result.reason })
+      const result = parseGptJson<{ reply?: string; reason?: string }>(content)
+      reply = result?.reply?.trim() || ''
+      reason = result?.reason ?? ''
     } catch (e) {
-      logger.error('自动回复: 生成或发送失败', e)
+      logger.error('自动回复: 生成回复失败，改用兜底回复', e)
+    }
+    if (!reply) {
+      reply = fallback
+      reason = 'AI 未返回有效回复，使用兜底话术'
+    }
+    try {
+      await sendText(msg.fromUid, friend?.encryptBossId || '', reply)
+      logger.info('自动回复: 已发送', { mid: msg.mid, reason })
+    } catch (e) {
+      logger.error('自动回复: 发送失败', e)
     }
   }
 

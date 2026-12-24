@@ -83,9 +83,8 @@ async function toggle(data: 'aiGreeting' | 'aiFiltering' | 'aiReply', enabled: b
             @update:model-value="toggle('aiReply', $event)"
           />
           <p class="text-xs text-muted">
-            HR 发来消息时自动判断并回复，支持多轮；每条未读消息按消息 ID
-            幂等处理，无法回答或涉及隐私时自动跳过。开启前请在「简历投递配置」中选择要发送的简历，以便
-            HR 索要简历时自动发送。
+            HR 发来的每条消息都会自动回复，支持多轮；前提条件只作为回复口径，按消息 ID
+            幂等处理。简历只在 HR 索要时发送，请先在「简历投递配置」中选择要发送的简历。
           </p>
           <LLMPromptEdit ref="replyEditor" data="aiReply" />
         </div>
