@@ -164,10 +164,10 @@ function describeApiError(error: unknown): Record<string, unknown> | undefined {
   return info
 }
 
-/** 自身 uid：优先用页面 _PAGE，避免 MQTT 尚未连接时取不到 */
+/** 自身 uid：优先用页面 _PAGE.uid（与消息 from.uid 同口径），避免 MQTT 尚未连接时取不到 */
 function getSelfUid(geek: GeekChatClientManager): number {
   const page = (window as any)._PAGE
-  return Number(page?.userId) || Number(page?.uid) || Number(geek.msgBuilder?.config.userId) || 0
+  return Number(page?.uid) || Number(page?.userId) || Number(geek.msgBuilder?.config.userId) || 0
 }
 
 export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager) {
@@ -313,11 +313,21 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   }
 
   /** 处理同一 HR 的一次对话（多条连续消息合并为一次回复决策） */
-  async function handleTurn(uid: number, msgs: IncomingMsg[]) {
+  async function handleTurn(uid: number, rawMsgs: IncomingMsg[]) {
     const conf = ctx.conf.formData
+    const selfUid = getSelfUid(geek)
+    // 硬过滤：任何情况下都不回复自己发的消息
+    const msgs = rawMsgs.filter((m) => m.fromUid !== selfUid)
+    if (msgs.length !== rawMsgs.length) {
+      pushAutoReplyLog('info', 'skip', '已过滤自身发送的消息，不参与回复', {
+        uid,
+        selfUid,
+        droppedMids: rawMsgs.filter((m) => m.fromUid === selfUid).map((m) => m.mid),
+      })
+    }
+    if (!msgs.length) return
     const friend = await getFriend(uid)
     const securityId = msgs.find((m) => m.securityId)?.securityId || friend?.securityId || ''
-    const selfUid = getSelfUid(geek)
     pushAutoReplyLog('info', 'received', `合并处理 ${msgs.length} 条消息 (uid=${uid})`, {
       mids: msgs.map((m) => m.mid),
       texts: msgs.map((m) => m.text),
@@ -622,6 +632,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   /** 新消息入口：运行中按 HR 合并，停止时加入积压 */
   function enqueue(msg: IncomingMsg, source: 'live' | 'backlog') {
+    const selfUid = getSelfUid(geek)
+    if (selfUid && msg.fromUid === selfUid) {
+      pushAutoReplyLog('info', 'skip', '忽略自己发送的消息', { mid: msg.mid, selfUid })
+      return
+    }
     if (seenMids.has(msg.mid) || processed.has(msg.mid)) return
     seenMids.add(msg.mid)
     if (!running.value) {
@@ -650,12 +665,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   /** 把停止期间积压的消息按 HR 合并成一次对话处理 */
   function flushPending() {
+    const selfUid = getSelfUid(geek)
     const items = pending.value.splice(0, pending.value.length)
     void savePending()
     refreshAutoReplyToolbar()
     if (!items.length) return
     const byUid = new Map<number, IncomingMsg[]>()
     for (const m of items) {
+      if (selfUid && m.fromUid === selfUid) continue
       const list = byUid.get(m.fromUid) ?? []
       list.push(m)
       byUid.set(m.fromUid, list)
@@ -792,6 +809,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   init = Promise.all([loadProcessed(), loadPending(), loadRunning()]).then(() => {
     refreshAutoReplyToolbar()
+    const selfUid = getSelfUid(geek)
     pushAutoReplyLog('info', 'init', '自动回复监听已挂载', {
       href: location.href,
       running: running.value,
@@ -800,8 +818,13 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       aiReplyModel: ctx.conf.formData.aiReply.model,
       resumeEnable: ctx.conf.formData.resume.enable,
       resumeId: ctx.conf.formData.resume.resumeId,
-      selfUid: getSelfUid(geek),
+      selfUid,
+      rawPageUid: (window as any)._PAGE?.uid,
+      rawPageUserId: (window as any)._PAGE?.userId,
     })
+    if (!selfUid) {
+      pushAutoReplyLog('warn', 'init', '未获取到自身 uid，无法过滤自己发送的消息')
+    }
     if (running.value) {
       flushPending()
       void scanBacklog()
