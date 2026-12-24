@@ -419,7 +419,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
   }
 
-  /** 扫描全部会话历史，补回我方最后一条消息之后未处理的 HR 消息 */
+  /** 扫描全部会话历史，补回我方最后一条消息之后未处理的 HR 消息（按 mid 数值判断，与接口顺序无关） */
   async function scanBacklog(): Promise<number> {
     const selfUid = geek.msgBuilder?.config.userId ?? 0
     let friendIds: number[]
@@ -429,7 +429,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       pushAutoReplyLog('warn', 'batch', '获取会话列表失败', { error: String(e) })
       return 0
     }
-    pushAutoReplyLog('info', 'batch', `开始扫描会话补回积压，共 ${friendIds.length} 个会话`)
+    pushAutoReplyLog('info', 'batch', `开始扫描会话补回未读，共 ${friendIds.length} 个会话`)
 
     const friendsByUid = new Map<number, BossGeekFriend>()
     for (let i = 0; i < friendIds.length && running.value; i += 150) {
@@ -442,19 +442,27 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
 
     let added = 0
+    let scanned = 0
     for (const [uid, friend] of friendsByUid) {
       if (!running.value) break
       if (!friend.encryptBossId) continue
       try {
-        const history = await getChatHistory(friend.encryptBossId, 30)
-        let lastSelfIndex = -1
-        for (let i = 0; i < history.length; i++) {
-          const m = history[i]
+        const history = await getChatHistory(friend.encryptBossId, 50)
+        scanned++
+        // 我方发出的最大 mid；之后（mid 更大）的 HR 消息都是未回复的
+        let lastSelfMid = 0
+        for (const m of history) {
           const fromUid = Number(m?.from?.uid ?? 0)
-          if (m?.received === false || (selfUid && fromUid === selfUid)) lastSelfIndex = i
+          if (m?.received === false || (selfUid && fromUid === selfUid)) {
+            lastSelfMid = Math.max(lastSelfMid, Number(m?.mid ?? 0))
+          }
         }
-        for (let i = lastSelfIndex + 1; i < history.length; i++) {
-          const msg = toIncomingMsg(history[i])
+        const unreplied = history
+          .filter((m) => Number(m?.mid ?? 0) > lastSelfMid)
+          .sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
+        let chatAdded = 0
+        for (const raw of unreplied) {
+          const msg = toIncomingMsg(raw)
           if (!msg || msg.fromUid === selfUid) continue
           if (!isPlainText(msg) && !isResumeRequest(msg)) continue
           if (processed.has(msg.mid) || pendingMids.has(msg.mid)) continue
@@ -462,14 +470,28 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           pendingMids.add(msg.mid)
           pending.value.push(msg)
           added++
+          chatAdded++
+        }
+        if (chatAdded > 0) {
+          pushAutoReplyLog('info', 'batch', `会话补回 ${chatAdded} 条未读`, {
+            uid,
+            name: friend.name,
+            history: history.length,
+            lastSelfMid,
+          })
         }
       } catch (e) {
         pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
       }
     }
-    pushAutoReplyLog('info', 'batch', `历史补回扫描完成，新增 ${added} 条待处理消息`, {
-      pending: pending.value.length,
-    })
+    pushAutoReplyLog(
+      'info',
+      'batch',
+      `未读扫描完成，扫描 ${scanned} 个会话，新增 ${added} 条待处理消息`,
+      {
+        pending: pending.value.length,
+      },
+    )
     refreshAutoReplyToolbar()
     return added
   }
@@ -512,7 +534,18 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       resumeId: ctx.conf.formData.resume.resumeId,
       selfUid: geek.msgBuilder?.config.userId ?? 0,
     })
+    // 运行中挂载时先补回所有未读消息，再处理积压队列
+    if (running.value) {
+      void scanBacklog().then(() => void drain())
+    }
   })
+
+  // 定时补扫未读，覆盖 MQTT 离线/多端产生的未读消息（按 mid 幂等，不会重复回复）
+  setInterval(() => {
+    if (running.value && !draining) {
+      void scanBacklog().then(() => void drain())
+    }
+  }, 180_000)
 
   geek.onMessage = (protocol) => {
     const messages = protocol?.messages

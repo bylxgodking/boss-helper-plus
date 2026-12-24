@@ -124,6 +124,12 @@ async function initialize() {
   markClean()
 }
 
+async function importConfig() {
+  await conf.confImport()
+  // 配置导入会原地修改 formData，但 AI 提示词/模型表单等组件在 setup 时一次性快照了本地 ref，
+  // 必须重建这些组件，否则界面仍显示导入前的旧值。
+  revision.value++
+}
 async function save() {
   await run(async () => {
     if ((await aiEditor.value?.save({ silent: true })) === false) return
@@ -287,7 +293,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
               variant="outline"
               block
               :disabled="!ready || busy"
-              @click="run(conf.confImport)"
+              @click="run(importConfig)"
             />
             <UButton
               label="导出当前配置"
