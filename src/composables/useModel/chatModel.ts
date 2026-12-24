@@ -136,7 +136,11 @@ export class ChatModel {
   async chat(
     agentName: MessageRole,
     data: WorkflowData<any, any>,
-    { disableMessages = false }: { disableMessages?: boolean } = {},
+    {
+      disableMessages = false,
+      timeout: timeoutOverride,
+      abortSignal,
+    }: { disableMessages?: boolean; timeout?: number; abortSignal?: AbortSignal } = {},
   ) {
     const _agent = this.agents.get(agentName)
     if (!_agent) {
@@ -149,7 +153,7 @@ export class ChatModel {
 
     const [agent, modelConf, model] = _agent
 
-    const timeout = modelConf.data?.other?.timeout ?? 60000
+    const timeout = timeoutOverride ?? modelConf.data?.other?.timeout ?? 60000
     let messages: ModelMessage[]
 
     if (typeof model.prompt === 'string') {
@@ -233,6 +237,7 @@ ${data.jobData.jobDescription}`,
     let index = -1
     const stream = await agent.stream({
       timeout,
+      ...(abortSignal ? { abortSignal } : {}),
       messages,
       onStart: (m) => {
         logger.debug('Chat start', m, stream)

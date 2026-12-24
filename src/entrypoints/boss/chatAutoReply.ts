@@ -30,7 +30,8 @@ const TURN_MERGE_MS = 2500 // 同一 HR 连续消息合并窗口
 const MAX_REPLIES_PER_TURN = 3 // 单次最多回复条数
 const MAX_MSGS_PER_TURN = 8 // 单次带入 AI 的最大消息数
 const MAX_SCAN_CONVERSATIONS = 60 // 每批处理的会话数
-const DUP_WINDOW_MS = 10 * 60 * 1000 // 相同 HR 消息重复跳过窗口
+const AI_REPLY_TIMEOUT_MS = 30_000 // AI 生成回复超时时间，防止队列卡住
+const DUP_WINDOW_MS = 10_000 // 相同 HR 消息重复跳过窗口（仅短窗口）
 const MAX_HISTORY = 20 // 每会话保留的最近对话轮数
 const ATTACHED_FLAG = '__bhAutoReplyAttached'
 
@@ -452,6 +453,15 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       })
       return true
     }
+    if (isHrAutoMessage(hrMessage)) {
+      for (const m of plainMsgs) appendHistory(uid, 'hr', m.text)
+      pushAutoReplyLog('info', 'skip', 'HR 消息疑似 AI/自动回复，跳过', {
+        uid,
+        mids,
+        text: hrMessage,
+      })
+      return true
+    }
     // 重复内容：相同 HR 在窗口内重复发同样的话，不再重复回复
     const lastReplied = lastRepliedByUid.get(uid)
     if (
@@ -558,6 +568,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     let aiFormat = ''
     let aiSkip = false
     const startAt = Date.now()
+    const controller = new AbortController()
+    const abortTimer = setTimeout(() => {
+      controller.abort(new DOMException(`AI 回复超时（${AI_REPLY_TIMEOUT_MS}ms）`, 'TimeoutError'))
+    }, AI_REPLY_TIMEOUT_MS)
     try {
       const content = await ctx.chatModel
         .chat(
@@ -573,7 +587,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
               messageCount: plainMsgs.length,
             },
           } as any,
-          { disableMessages: true },
+          {
+            disableMessages: true,
+            timeout: AI_REPLY_TIMEOUT_MS,
+            abortSignal: controller.signal,
+          },
         )
         .then((r) => r.text)
       aiRaw = content
@@ -600,15 +618,33 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         error: String(e),
         apiError: describeApiError(apiError),
       })
+    } finally {
+      clearTimeout(abortTimer)
     }
     if (aiSkip) {
-      pushAutoReplyLog('info', 'skip', 'AI 判断本轮无需回复，跳过', {
-        uid,
-        mids,
-        reason,
-        raw: aiRaw,
-      })
-      return true
+      // 只在代码已判定为拒绝/HR自动回复时允许跳过；普通 HR 消息一律回复
+      if (isRejectionMessage(hrMessage) || isHrAutoMessage(hrMessage)) {
+        pushAutoReplyLog('info', 'skip', 'AI 判断本轮无需回复，跳过', {
+          uid,
+          mids,
+          reason,
+          raw: aiRaw,
+        })
+        return true
+      }
+      pushAutoReplyLog(
+        'warn',
+        'reply',
+        'AI 返回无需回复，但消息不属于拒绝/自动回复，使用兜底回复',
+        {
+          uid,
+          mids,
+          reason,
+          raw: aiRaw,
+        },
+      )
+      replies = [fallback]
+      reason = 'AI 返回空回复，使用兜底话术'
     }
     if (!replies.length) {
       replies = [fallback]
@@ -716,6 +752,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
     if (seenMids.has(msg.mid) || processed.has(msg.mid)) return
     seenMids.add(msg.mid)
+    if (source === 'live') {
+      pushAutoReplyLog(
+        'info',
+        'received',
+        `收到实时消息 mid=${msg.mid} (uid=${msg.fromUid}, type=${msg.type}, bodyType=${msg.bodyType})`,
+        { text: msg.text },
+      )
+    }
     if (!running.value) {
       pending.value.push(msg)
       if (pending.value.length > MAX_PENDING) {
