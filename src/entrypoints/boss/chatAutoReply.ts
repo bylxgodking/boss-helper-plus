@@ -282,6 +282,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let repliedToday = 0
   let statsDate = ''
   let statsRefreshing = false
+  let consecutiveSendFailures = 0
 
   function todayKey() {
     const d = new Date()
@@ -497,6 +498,19 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       else void start()
     },
   )
+
+  geek.onStatus = (event, detail) => {
+    if (event === 'connect') {
+      consecutiveSendFailures = 0
+      pushAutoReplyLog('info', 'batch', 'MQTT 已连接')
+    } else if (event === 'close' || event === 'offline') {
+      pushAutoReplyLog('warn', 'batch', 'MQTT 连接断开，正在重连')
+    } else if (event === 'error') {
+      pushAutoReplyLog('error', 'batch', 'MQTT 错误', { error: describeApiError(detail) })
+    } else if (event === 'reconnect-failed') {
+      pushAutoReplyLog('error', 'batch', 'MQTT 重连失败', { error: describeApiError(detail) })
+    }
+  }
 
   async function loadProcessed() {
     try {
@@ -930,6 +944,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       try {
         await sendText(uid, friend?.encryptBossId || '', reply)
         sent++
+        consecutiveSendFailures = 0
         bumpReplied(1)
         appendHistory(uid, 'me', reply)
         pushAutoReplyLog('info', 'reply', `已发送自动回复：${reply}`, {
@@ -939,17 +954,30 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           reason,
         })
       } catch (e) {
+        consecutiveSendFailures++
         pushAutoReplyLog('error', 'reply', '自动回复发送失败', {
           uid,
           reply,
           error: String(e),
+          consecutiveFailures: consecutiveSendFailures,
         })
+        if (consecutiveSendFailures >= 3) {
+          pushAutoReplyLog(
+            'error',
+            'batch',
+            '连续 3 次发送失败，已自动停止自动回复（请检查 MQTT 连接、平台限制或账号风控）',
+            { uid, error: String(e) },
+          )
+          stop()
+        }
         break
       }
       if (replies.length > 1) await delay(600)
     }
     if (sent > 0) {
       lastRepliedByUid.set(uid, { text: normalizedHr, at: Date.now() })
+      // 拟人间隔，避免短时间高频发送触发平台限流/断连
+      await delay(800 + Math.floor(Math.random() * 800))
       return true
     }
     return false

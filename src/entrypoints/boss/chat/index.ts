@@ -9,6 +9,8 @@ export class GeekChatClientManager {
   msgBuilder!: ProtoBufferMessage
   /** 收到服务器下发的 ChatProtocol 时回调（用于自动回复 HR / 自动发简历） */
   onMessage?: (protocol: any) => void
+  /** MQTT 连接状态变化回调（用于把断线/重连失败写入自动回复日志） */
+  onStatus?: (event: string, detail?: unknown) => void
 
   private connecting?: Promise<void>
   private reconnectTimer?: ReturnType<typeof setTimeout>
@@ -20,6 +22,7 @@ export class GeekChatClientManager {
       this.reconnectTimer = undefined
       void this.connect().catch((error) => {
         logger.error('消息发送ws: 重新初始化失败', error)
+        this.onStatus?.('reconnect-failed', error)
         this.scheduleReconnect()
       })
     }, this.retryDelay)
@@ -109,6 +112,7 @@ export class GeekChatClientManager {
 
     this.client = client
     client.on('connect', () => {
+      this.onStatus?.('connect')
       try {
         const cookie = document.cookie
           .split(';')
@@ -176,11 +180,16 @@ export class GeekChatClientManager {
     })
     client.on('close', () => {
       logger.warn('消息发送ws: MQTT 连接关闭')
+      this.onStatus?.('close')
       if (this.client === client) this.scheduleReconnect()
     })
-    client.on('offline', () => logger.warn('消息发送ws: MQTT 离线'))
+    client.on('offline', () => {
+      logger.warn('消息发送ws: MQTT 离线')
+      this.onStatus?.('offline')
+    })
     client.on('error', (error) => {
       logger.error('消息发送ws: MQTT 错误', error)
+      this.onStatus?.('error', error)
       client.end(true)
       if (this.client === client) this.scheduleReconnect()
     })
