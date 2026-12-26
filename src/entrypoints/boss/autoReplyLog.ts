@@ -16,6 +16,7 @@ export type AutoReplyLogAction =
 
 export interface AutoReplyLogEntry {
   id: number
+  /** 完整日期时间 YYYY-MM-DD HH:mm:ss */
   time: string
   level: AutoReplyLogLevel
   action: AutoReplyLogAction
@@ -23,11 +24,42 @@ export interface AutoReplyLogEntry {
   detail?: string
 }
 
+/** 已发简历企业的详细记录（用于汇总回看投给过哪些公司/HR） */
+export interface ResumeSentRecord {
+  id: number
+  time: string
+  uid: number
+  /** 企业名称 */
+  company: string
+  /** HR 名称 */
+  hrName: string
+  /** 岗位名称 */
+  jobTitle: string
+  /** 发送的简历名称 */
+  resumeName: string
+  /** 发送方式：卡片同意 / 主动发送 */
+  mode: '卡片同意' | '主动发送'
+  mid?: string
+}
+
 const STORAGE_KEY = 'local:auto-reply-logs'
+const RESUME_SENT_KEY = 'local:auto-reply-resume-sent'
 const STATS_VIEW_KEY = 'local:auto-reply-stats-view'
-const MAX_LOGS = 200
-const MAX_PANEL_LOGS = 60
+const MAX_LOGS = 500
+const MAX_PANEL_LOGS = 200
+const MAX_RESUME_SENT = 500
 const PANEL_HOST_ID = 'bh-auto-reply-logs'
+
+const ACTION_LABEL: Record<AutoReplyLogAction, string> = {
+  init: '初始化',
+  received: '收到消息',
+  skip: '跳过',
+  resume: '发简历',
+  reply: '回复',
+  batch: '批次',
+  error: '错误',
+  need_human: '待人工',
+}
 
 export interface AutoReplyStats {
   /** 剩余未回消息数 */
@@ -46,7 +78,7 @@ export function refreshAutoReplyStatsPanel() {
   if (!el) return
   const s = autoReplyStats.value
   const updated = s.updatedAt ? formatTime(new Date(s.updatedAt)) : '--:--:--'
-  el.textContent = `剩余未回 ${s.remaining} 条 · 已回 ${s.replied} 条 · 更新 ${updated}`
+  el.textContent = `剩余未回 ${s.remaining} 条 · 今日已回 ${s.replied} 条 · 已发简历 ${resumeSentRecords.value.length} 次/${uniqueCompanyCount()} 家企业 · 更新 ${updated}`
 }
 
 export function setAutoReplyStats(stats: Partial<AutoReplyStats>) {
@@ -121,7 +153,9 @@ export function refreshAutoReplyToolbar() {
 
 function formatTime(date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function stringifyDetail(detail?: unknown): string | undefined {
@@ -180,6 +214,91 @@ export async function clearAutoReplyLogs() {
   renderPanel()
 }
 
+export const resumeSentRecords = ref<ResumeSentRecord[]>([])
+let nextResumeId = 1
+let resumePersistTimer: ReturnType<typeof setTimeout> | undefined
+
+function scheduleResumePersist() {
+  if (resumePersistTimer) clearTimeout(resumePersistTimer)
+  resumePersistTimer = setTimeout(() => {
+    resumePersistTimer = undefined
+    void counter.storageSet(RESUME_SENT_KEY, [...resumeSentRecords.value]).catch((e) => {
+      logger.warn('发简历记录: 保存失败', e)
+    })
+  }, 300)
+}
+
+export async function loadResumeSentRecords() {
+  try {
+    const stored = await counter.storageGet<ResumeSentRecord[]>(RESUME_SENT_KEY, [])
+    if (Array.isArray(stored)) {
+      resumeSentRecords.value = stored.slice(-MAX_RESUME_SENT)
+      nextResumeId = Math.max(0, ...stored.map((r) => Number(r.id) || 0)) + 1
+    }
+  } catch (e) {
+    logger.warn('发简历记录: 读取失败', e)
+  }
+  renderResumeStats()
+}
+
+export async function clearResumeSentRecords() {
+  if (resumePersistTimer) {
+    clearTimeout(resumePersistTimer)
+    resumePersistTimer = undefined
+  }
+  resumeSentRecords.value = []
+  try {
+    await counter.storageSet(RESUME_SENT_KEY, [])
+  } catch (e) {
+    logger.warn('发简历记录: 清空失败', e)
+  }
+  renderResumeStats()
+  renderPanel()
+}
+
+/** 记录一次成功发送的简历（企业/HR/岗位/简历/方式/时间），供面板汇总回看 */
+export function pushResumeSentRecord(info: {
+  uid: number
+  company?: string
+  hrName?: string
+  jobTitle?: string
+  resumeName?: string
+  mode: ResumeSentRecord['mode']
+  mid?: string
+}) {
+  const record: ResumeSentRecord = {
+    id: nextResumeId++,
+    time: formatTime(),
+    uid: info.uid,
+    company: info.company || '未知企业',
+    hrName: info.hrName || '未知HR',
+    jobTitle: info.jobTitle || '',
+    resumeName: info.resumeName || '',
+    mode: info.mode,
+    mid: info.mid,
+  }
+  resumeSentRecords.value.push(record)
+  if (resumeSentRecords.value.length > MAX_RESUME_SENT) {
+    resumeSentRecords.value.splice(0, resumeSentRecords.value.length - MAX_RESUME_SENT)
+  }
+  scheduleResumePersist()
+  renderResumeStats()
+}
+
+/** 已发简历企业去重数量 */
+function uniqueCompanyCount(): number {
+  return new Set(resumeSentRecords.value.map((r) => r.company)).size
+}
+
+function renderResumeStats() {
+  if (!panelHost) return
+  const el = panelHost.shadowRoot?.getElementById('bh-ar-resume-stats')
+  if (!el) return
+  const total = resumeSentRecords.value.length
+  const companies = uniqueCompanyCount()
+  el.textContent = `已发简历 ${total} 次 · 涉及 ${companies} 家企业`
+}
+
 const PANEL_STYLE = `
   :host { all: initial; }
   .bh-ar-root { font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e5e7eb; }
@@ -206,13 +325,13 @@ const PANEL_STYLE = `
     box-shadow: 0 2px 8px rgba(0,0,0,.25); display: none;
   }
   .bh-ar-human-banner {
-    max-width: 420px; margin-bottom: 8px; padding: 8px 12px;
+    max-width: 680px; margin-bottom: 8px; padding: 8px 12px;
     background: #f59e0b; color: #111827; border-radius: 6px; font-size: 12px;
     font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.35); display: none;
     line-height: 1.5; word-break: break-all;
   }
   .bh-ar-panel {
-    width: 420px; max-width: calc(100vw - 24px); margin-bottom: 8px;
+    width: 680px; max-width: calc(100vw - 24px); margin-bottom: 8px;
     background: #111827; border: 1px solid #374151; border-radius: 8px;
     box-shadow: 0 8px 24px rgba(0,0,0,.35); overflow: hidden;
   }
@@ -224,44 +343,163 @@ const PANEL_STYLE = `
     padding: 6px 10px; background: #0f172a; color: #93c5fd;
     font-size: 12px; border-bottom: 1px solid #1f2937;
   }
+  .bh-ar-resume-stats {
+    padding: 5px 10px; background: #0b1220; color: #86efac;
+    font-size: 12px; border-bottom: 1px solid #1f2937;
+  }
+  .bh-ar-tabs {
+    display: flex; gap: 4px; padding: 6px 8px; background: #111827;
+    border-bottom: 1px solid #1f2937; flex-wrap: wrap;
+  }
+  .bh-ar-tabs button {
+    border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer;
+    background: #1f2937; color: #9ca3af; font-size: 12px;
+  }
+  .bh-ar-tabs button.active { background: #2563eb; color: #fff; font-weight: 600; }
   .bh-ar-actions { display: flex; gap: 6px; }
   .bh-ar-actions button {
     border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer;
     background: #374151; color: #e5e7eb; font-size: 12px;
   }
-  .bh-ar-list { max-height: 360px; overflow-y: auto; padding: 6px 8px; }
-  .bh-ar-item { padding: 4px 0; border-bottom: 1px solid #1f2937; word-break: break-all; }
+  .bh-ar-list { max-height: 600px; overflow-y: auto; padding: 6px 8px; }
+  .bh-ar-item { padding: 6px 0; border-bottom: 1px solid #1f2937; word-break: break-all; }
   .bh-ar-item:last-child { border-bottom: 0; }
   .bh-ar-meta { color: #9ca3af; font-size: 11px; }
+  .bh-ar-tag {
+    display: inline-block; padding: 0 5px; border-radius: 4px; margin-right: 5px;
+    font-size: 10px; font-weight: 600; background: #374151; color: #e5e7eb;
+  }
+  .bh-ar-tag.resume { background: #166534; color: #bbf7d0; }
+  .bh-ar-tag.need_human { background: #92400e; color: #fde68a; }
+  .bh-ar-tag.reply { background: #1e40af; color: #bfdbfe; }
+  .bh-ar-tag.skip { background: #374151; color: #d1d5db; }
+  .bh-ar-tag.error { background: #991b1b; color: #fecaca; }
   .bh-ar-msg { margin-top: 2px; }
-  .bh-ar-detail { margin-top: 2px; color: #9ca3af; font-size: 11px; white-space: pre-wrap; }
+  .bh-ar-detail {
+    margin-top: 3px; color: #9ca3af; font-size: 11px; white-space: pre-wrap;
+    background: #0b1220; border-radius: 4px; padding: 4px 6px; line-height: 1.45;
+  }
   .bh-ar-info .bh-ar-msg { color: #e5e7eb; }
   .bh-ar-warn .bh-ar-msg { color: #fbbf24; }
   .bh-ar-error .bh-ar-msg { color: #f87171; }
   .bh-ar-need_human .bh-ar-msg { color: #fbbf24; font-weight: 600; }
   .bh-ar-empty { color: #9ca3af; padding: 12px 0; text-align: center; }
+  .bh-ar-resume-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .bh-ar-resume-table th, .bh-ar-resume-table td {
+    text-align: left; padding: 5px 6px; border-bottom: 1px solid #1f2937; vertical-align: top;
+  }
+  .bh-ar-resume-table th { color: #9ca3af; font-weight: 600; background: #0f172a; position: sticky; top: 0; }
+  .bh-ar-resume-table tr:hover td { background: #1f2937; }
+  .bh-ar-mode {
+    display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px;
+  }
+  .bh-ar-mode.active { background: #166534; color: #bbf7d0; }
+  .bh-ar-mode.accept { background: #1e40af; color: #bfdbfe; }
 `
+
+type PanelTab = 'all' | 'resume' | 'need_human' | 'reply' | 'skip' | 'error'
+let panelTab: PanelTab = 'all'
+
+function escHtml(s: string): string {
+  return s.replace(
+    /[&<>"]/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
+  )
+}
+
+/** 把 JSON 字符串美化成易读的多行 key: value，避免一坨转义 JSON */
+function formatDetail(detail?: string): string | undefined {
+  if (!detail) return undefined
+  const trimmed = detail.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const obj = JSON.parse(trimmed)
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        return Object.entries(obj)
+          .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+          .join('\n')
+      }
+      return JSON.stringify(obj, null, 2)
+    } catch {
+      // 部分截断的 JSON，直接原样显示
+    }
+  }
+  return detail
+}
+
+function renderResumeTable(): string {
+  const records = [...resumeSentRecords.value].reverse()
+  if (!records.length) return '<div class="bh-ar-empty">暂无发简历记录</div>'
+  const rows = records
+    .map((r) => {
+      const modeCls = r.mode === '主动发送' ? 'active' : 'accept'
+      return `<tr>
+        <td>${escHtml(r.time)}</td>
+        <td>${escHtml(r.company)}</td>
+        <td>${escHtml(r.hrName)}</td>
+        <td>${escHtml(r.jobTitle || '-')}</td>
+        <td>${escHtml(r.resumeName || '-')}</td>
+        <td><span class="bh-ar-mode ${modeCls}">${escHtml(r.mode)}</span></td>
+      </tr>`
+    })
+    .join('')
+  return `<table class="bh-ar-resume-table">
+    <thead><tr><th>时间</th><th>企业</th><th>HR</th><th>岗位</th><th>简历</th><th>方式</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`
+}
+
+function renderLogsList(): string {
+  const filtered =
+    panelTab === 'all'
+      ? autoReplyLogs.value
+      : autoReplyLogs.value.filter((e) => {
+          if (panelTab === 'error') return e.level === 'error' || e.action === 'error'
+          return e.action === panelTab
+        })
+  const entries = filtered.slice(-MAX_PANEL_LOGS).reverse()
+  if (!entries.length) return '<div class="bh-ar-empty">暂无匹配日志</div>'
+  return entries
+    .map((e) => {
+      const label = ACTION_LABEL[e.action] || e.action
+      return `<div class="bh-ar-item bh-ar-${e.level}">
+        <div class="bh-ar-meta">${escHtml(e.time)} · <span class="bh-ar-tag ${escHtml(
+          e.action,
+        )}">${escHtml(label)}</span>${escHtml(e.action)}</div>
+        <div class="bh-ar-msg">${escHtml(e.message)}</div>
+        ${
+          e.detail ? `<div class="bh-ar-detail">${escHtml(formatDetail(e.detail) || '')}</div>` : ''
+        }
+      </div>`
+    })
+    .join('')
+}
 
 function renderPanel() {
   if (!panelBody) return
-  const entries = autoReplyLogs.value.slice(-MAX_PANEL_LOGS).reverse()
-  panelBody.innerHTML =
-    entries.length === 0
-      ? '<div class="bh-ar-empty">暂无自动回复日志</div>'
-      : entries
-          .map((e) => {
-            const esc = (s: string) =>
-              s.replace(
-                /[&<>"]/g,
-                (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
-              )
-            return `<div class="bh-ar-item bh-ar-${e.level}">
-              <div class="bh-ar-meta">${esc(e.time)} · ${esc(e.action)}</div>
-              <div class="bh-ar-msg">${esc(e.message)}</div>
-              ${e.detail ? `<div class="bh-ar-detail">${esc(e.detail)}</div>` : ''}
-            </div>`
-          })
-          .join('')
+  panelBody.innerHTML = panelTab === 'resume' ? renderResumeTable() : renderLogsList()
+}
+
+function renderPanelTabs() {
+  if (!panelHost) return
+  const tabs = panelHost.shadowRoot?.getElementById('bh-ar-tabs')
+  if (!tabs) return
+  const list: Array<{ key: PanelTab; label: string }> = [
+    { key: 'all', label: '全部日志' },
+    { key: 'resume', label: '已发简历企业' },
+    { key: 'need_human', label: '待人工' },
+    { key: 'reply', label: '回复' },
+    { key: 'skip', label: '跳过' },
+    { key: 'error', label: '错误' },
+  ]
+  tabs.innerHTML = list
+    .map(
+      (t) =>
+        `<button type="button" data-tab="${t.key}" class="${
+          panelTab === t.key ? 'active' : ''
+        }">${t.label}</button>`,
+    )
+    .join('')
 }
 
 function ensurePanel() {
@@ -288,7 +526,9 @@ function ensurePanel() {
           <button type="button" id="bh-ar-close">×</button>
         </div>
       </div>
-      <div class="bh-ar-stats" id="bh-ar-stats">剩余未回 0 条 · 已回 0 条</div>
+      <div class="bh-ar-stats" id="bh-ar-stats">剩余未回 0 条 · 今日已回 0 条</div>
+      <div class="bh-ar-resume-stats" id="bh-ar-resume-stats">已发简历 0 次 · 涉及 0 家企业</div>
+      <div class="bh-ar-tabs" id="bh-ar-tabs"></div>
       <div class="bh-ar-list" id="bh-ar-list"></div>
     </div>
     <div class="bh-ar-bar">
@@ -315,18 +555,31 @@ function ensurePanel() {
     if (panel) panel.style.display = 'none'
   })
   shadow.getElementById('bh-ar-clear')?.addEventListener('click', () => {
-    void clearAutoReplyLogs()
+    if (panelTab === 'resume') void clearResumeSentRecords()
+    else void clearAutoReplyLogs()
   })
   shadow.getElementById('bh-ar-human-badge')?.addEventListener('click', () => {
     panelVisible = true
+    panelTab = 'need_human'
     if (panel) panel.style.display = 'block'
+    renderPanelTabs()
+    renderPanel()
+  })
+  shadow.getElementById('bh-ar-tabs')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement)?.closest('button[data-tab]') as HTMLElement | null
+    const tab = btn?.dataset.tab as PanelTab | undefined
+    if (!tab) return
+    panelTab = tab
+    renderPanelTabs()
     renderPanel()
   })
   ;(document.body || document.documentElement).appendChild(host)
   panelHost = host
   refreshAutoReplyToolbar()
   refreshAutoReplyStatsPanel()
+  renderResumeStats()
   renderNeedHumanBadge()
+  renderPanelTabs()
   if (panelVisible) renderPanel()
 }
 
@@ -431,6 +684,7 @@ export function pushNeedHumanAttention(info: {
 
 export function mountAutoReplyLogPanel() {
   void loadAutoReplyLogs().then(() => {
+    void loadResumeSentRecords()
     if (document.body) ensurePanel()
     else document.addEventListener('DOMContentLoaded', () => ensurePanel(), { once: true })
     if (autoReplyLogs.value.length) {

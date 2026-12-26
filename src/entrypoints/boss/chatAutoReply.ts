@@ -9,6 +9,7 @@ import {
   mountAutoReplyLogPanel,
   pushAutoReplyLog,
   pushNeedHumanAttention,
+  pushResumeSentRecord,
   refreshAutoReplyToolbar,
   registerAutoReplyToolbar,
   setAutoReplyStats,
@@ -770,15 +771,20 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     setTaskStage('getFriend')
     const friend = await getFriend(uid)
     const securityId = msgs.find((m) => m.securityId)?.securityId || friend?.securityId || ''
-    pushAutoReplyLog('info', 'received', `合并处理 ${msgs.length} 条消息 (uid=${uid})`, {
-      mids: msgs.map((m) => m.mid),
-      texts: msgs.map((m) => m.text),
-      selfUid,
-      securityId: securityId ? '已获取' : '缺失',
-      friend: friend
-        ? { name: friend.name, title: friend.title, brandName: friend.brandName }
-        : null,
-    })
+    pushAutoReplyLog(
+      'info',
+      'received',
+      `收到「${friend?.brandName || '未知企业'} · ${friend?.name || 'HR'}」${msgs.length} 条消息`,
+      {
+        mids: msgs.map((m) => m.mid),
+        texts: msgs.map((m) => m.text),
+        selfUid,
+        securityId: securityId ? '已获取' : '缺失',
+        friend: friend
+          ? { name: friend.name, title: friend.title, brandName: friend.brandName }
+          : null,
+      },
+    )
 
     // 0) 用完整聊天历史刷新对话上下文（包含用户手动回复），并检测用户是否已手动回复本轮
     setTaskStage('fullHistory')
@@ -818,6 +824,18 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           pushAutoReplyLog('info', 'resume', `已同意并发送附件简历：${conf.resume.resumeName}`, {
             mid: resumeMsg.mid,
             resumeId: conf.resume.resumeId,
+            company: friend?.brandName,
+            hrName: friend?.name,
+            jobTitle: jobInfoByUid.get(uid)?.title,
+          })
+          pushResumeSentRecord({
+            uid,
+            company: friend?.brandName,
+            hrName: friend?.name,
+            jobTitle: jobInfoByUid.get(uid)?.title,
+            resumeName: conf.resume.resumeName,
+            mode: '卡片同意',
+            mid: resumeMsg.mid,
           })
         } catch (e) {
           pushAutoReplyLog('error', 'resume', '自动发送简历失败', {
@@ -1138,7 +1156,19 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           uid,
           mids,
           resumeId: conf.resume.resumeId,
+          company: jobInfo?.company || friend?.brandName,
+          hrName: friend?.name,
+          jobName,
           reason,
+        })
+        pushResumeSentRecord({
+          uid,
+          company: jobInfo?.company || friend?.brandName,
+          hrName: friend?.name,
+          jobTitle: jobName,
+          resumeName: conf.resume.resumeName,
+          mode: '主动发送',
+          mid: String(mids[0] ?? ''),
         })
       } catch (e) {
         pushAutoReplyLog('error', 'resume', '主动发送简历失败', {
