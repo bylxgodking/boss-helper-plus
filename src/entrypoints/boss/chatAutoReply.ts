@@ -5,8 +5,10 @@ import { delay } from '@/utils'
 import { parseGptJson } from '@/utils/ai'
 
 import {
+  clearNeedHumanAttention,
   mountAutoReplyLogPanel,
   pushAutoReplyLog,
+  pushNeedHumanAttention,
   refreshAutoReplyToolbar,
   registerAutoReplyToolbar,
   setAutoReplyStats,
@@ -21,6 +23,7 @@ import {
   getGeekChatInbox,
   getGeekFriendList,
   getJobDetail,
+  sendResumeToBoss,
 } from './requests'
 import type { BossGeekFriend } from './requests'
 
@@ -37,7 +40,9 @@ const AI_REPLY_TIMEOUT_MS = 30_000 // AI 生成回复超时时间，防止队列
 const REPLY_STATS_KEY = 'local:auto-reply-stats'
 const STATS_REFRESH_MS = 60_000 // 顶部统计每 60 秒刷新一次
 const DUP_WINDOW_MS = 10_000 // 相同 HR 消息重复跳过窗口（仅短窗口）
-const MAX_HISTORY = 20 // 每会话保留的最近对话轮数
+const MAX_HISTORY = 60 // 每会话保留的最近对话轮数（尽量把完整对话传给 AI）
+const MAX_HISTORY_CHARS = 8000 // 传给 AI 的完整对话字符上限
+const CLOSING_LINE = '好的，感谢您的时间，祝顺利～' // HR 明确拒绝/结束时的简短收尾，不争取
 const ATTACHED_FLAG = '__bhAutoReplyAttached'
 
 interface ConvTurn {
@@ -128,21 +133,28 @@ function isPlainText(msg: IncomingMsg): boolean {
   return msg.bodyType === 1 && msg.text.length > 0 && msg.type !== 4
 }
 
+type ReplyAction = 'reply' | 'send_resume' | 'skip' | 'need_human'
+
 interface ParsedReplies {
   replies: string[]
   reason: string
   /** AI 判断无需回复（如 HR 已明确拒绝/结束对话） */
   skip: boolean
+  /** AI 意图识别结果 */
+  action: ReplyAction
   format: 'json' | 'plain' | 'empty'
 }
 
-/** 兼容 JSON {replies, reason} / {reply, reason} / {skip} / 纯文本，返回要发送的消息列表 */
+const REPLY_ACTIONS: ReplyAction[] = ['reply', 'send_resume', 'skip', 'need_human']
+
+/** 兼容 JSON {action, replies, reason} / {replies, reason} / {reply, reason} / {skip} / 纯文本 */
 function parseReplies(content: string): ParsedReplies {
   const trimmed = content.trim()
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
   const candidate = fenced?.[1]?.trim() ?? trimmed
   if (candidate.startsWith('{')) {
     const parsed = parseGptJson<{
+      action?: unknown
       replies?: unknown
       reply?: unknown
       reason?: unknown
@@ -150,17 +162,62 @@ function parseReplies(content: string): ParsedReplies {
     }>(candidate)
     if (parsed && typeof parsed === 'object') {
       const reason = typeof parsed.reason === 'string' ? parsed.reason : ''
+      const action: ReplyAction | null =
+        typeof parsed.action === 'string' && REPLY_ACTIONS.includes(parsed.action as ReplyAction)
+          ? (parsed.action as ReplyAction)
+          : null
+      const replies = Array.isArray(parsed.replies)
+        ? parsed.replies
+            .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+            .map((r) => r.trim())
+        : typeof parsed.reply === 'string' && parsed.reply.trim()
+          ? [parsed.reply.trim()]
+          : []
+      if (action === 'need_human') {
+        return { replies: [], reason, skip: true, action: 'need_human', format: 'json' }
+      }
+      if (action === 'skip') {
+        return { replies: [], reason, skip: true, action: 'skip', format: 'json' }
+      }
+      if (action === 'send_resume') {
+        return {
+          replies: replies.slice(0, MAX_REPLIES_PER_TURN),
+          reason,
+          skip: false,
+          action: 'send_resume',
+          format: 'json',
+        }
+      }
+      if (action === 'reply') {
+        return {
+          replies: replies.slice(0, MAX_REPLIES_PER_TURN),
+          reason,
+          skip: replies.length === 0,
+          action: 'reply',
+          format: 'json',
+        }
+      }
+      // 旧格式兼容：无 action 字段
       if (Array.isArray(parsed.replies)) {
-        const replies = parsed.replies
-          .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
-          .map((r) => r.trim())
-        return { replies, reason, skip: replies.length === 0, format: 'json' }
+        return {
+          replies,
+          reason,
+          skip: replies.length === 0,
+          action: replies.length === 0 ? 'skip' : 'reply',
+          format: 'json',
+        }
       }
       if (typeof parsed.reply === 'string' && parsed.reply.trim()) {
-        return { replies: [parsed.reply.trim()], reason, skip: false, format: 'json' }
+        return {
+          replies: [parsed.reply.trim()],
+          reason,
+          skip: false,
+          action: 'reply',
+          format: 'json',
+        }
       }
       if (parsed.skip === true) {
-        return { replies: [], reason, skip: true, format: 'json' }
+        return { replies: [], reason, skip: true, action: 'skip', format: 'json' }
       }
     }
   }
@@ -169,6 +226,7 @@ function parseReplies(content: string): ParsedReplies {
     replies: plain ? [plain] : [],
     reason: plain ? 'AI 直接输出文本回复' : '',
     skip: false,
+    action: plain ? 'reply' : 'skip',
     format: plain ? 'plain' : 'empty',
   }
 }
@@ -277,6 +335,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const bossDataTried = new Set<number>()
   const jobInfoAttempted = new Set<number>()
   const lastRepliedByUid = new Map<number, { text: string; at: number }>() // 已回复内容，避免重复回
+  const lastClosingByUid = new Map<number, number>() // 已发过拒绝收尾的时间，避免重复收尾
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
   let init: Promise<void>
@@ -415,11 +474,12 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     return list
       .map((t) => `${t.role === 'hr' ? 'HR' : '我'}: ${t.text}`)
       .join('\n')
-      .slice(0, 2000)
+      .slice(-MAX_HISTORY_CHARS)
   }
 
-  function seedHistoryFromRaw(uid: number, rawHistory: any[], selfUid: number) {
-    if (historyByUid.has(uid)) return
+  /** 用服务端聊天历史重建对话上下文（含用户手动回复），force=true 时覆盖已有缓存 */
+  function seedHistoryFromRaw(uid: number, rawHistory: any[], selfUid: number, force = false) {
+    if (!force && historyByUid.has(uid)) return
     const list: ConvTurn[] = []
     for (const m of rawHistory) {
       const text = msgText(m?.body)
@@ -661,6 +721,38 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
   }
 
+  /** 拉取会话完整历史（按 mid 升序），用于把全部对话交给 AI 做意图识别 */
+  async function fetchFullHistory(friend?: BossGeekFriend, count = 30): Promise<any[]> {
+    if (!friend?.encryptBossId) return []
+    try {
+      const history = await withTimeout(getChatHistory(friend.encryptBossId, count), 6000, [])
+      return [...history].sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
+    } catch (e) {
+      pushAutoReplyLog('warn', 'batch', '拉取完整聊天历史失败', { error: String(e) })
+      return []
+    }
+  }
+
+  /**
+   * 检测本轮 HR 消息之后用户是否已手动回复（含任意端发的消息）。
+   * 用「历史尾部已包含本轮 HR 文本 + 最后一条有意义消息来自我方」双条件，避免 history 接口滞后误判。
+   */
+  function hasManualReplyAfterTurn(sorted: any[], selfUid: number, msgs: IncomingMsg[]): boolean {
+    const meaningful = sorted.filter((m) => Number(m?.type ?? 0) !== 4)
+    if (!meaningful.length) return false
+    const last = meaningful[meaningful.length - 1]
+    const fromUid = Number(last?.from?.uid ?? 0)
+    const lastIsSelf = last?.received === false || (selfUid > 0 && fromUid === selfUid)
+    if (!lastIsSelf) return false
+    // 确认历史已同步到本轮 HR 消息，避免历史滞后把旧的我方消息当成「刚手动回复」
+    const tailTexts = meaningful
+      .slice(-Math.max(MAX_MSGS_PER_TURN, msgs.length + 4))
+      .map((m) => String(m?.body?.text ?? '').trim())
+      .filter(Boolean)
+    const hrTexts = msgs.map((m) => m.text.trim()).filter(Boolean)
+    return hrTexts.some((t) => tailTexts.some((ht) => ht === t || ht.includes(t) || t.includes(ht)))
+  }
+
   /** 处理同一 HR 的一次对话（多条连续消息合并为一次回复决策） */
   async function handleTurn(uid: number, rawMsgs: IncomingMsg[]): Promise<boolean> {
     const conf = ctx.conf.formData
@@ -687,6 +779,20 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         ? { name: friend.name, title: friend.title, brandName: friend.brandName }
         : null,
     })
+
+    // 0) 用完整聊天历史刷新对话上下文（包含用户手动回复），并检测用户是否已手动回复本轮
+    setTaskStage('fullHistory')
+    const fullHistory = await fetchFullHistory(friend)
+    if (fullHistory.length) {
+      seedHistoryFromRaw(uid, fullHistory, selfUid, true)
+      if (hasManualReplyAfterTurn(fullHistory, selfUid, msgs)) {
+        pushAutoReplyLog('info', 'skip', '检测到本轮消息后用户已手动回复，跳过自动回复', {
+          uid,
+          mids: msgs.map((m) => m.mid),
+        })
+        return true
+      }
+    }
 
     // 1) HR 索要简历：同意并发送用户所选附件简历（同一对话只处理一次）
     const resumeMsg = msgs.find(isResumeRequest)
@@ -740,14 +846,32 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       .slice(0, 3000)
     const normalizedHr = normalizeMsgText(hrMessage)
 
-    // 拒绝/结束对话：不要继续回复或争取
+    // 拒绝/结束对话：只回一句简短礼貌收尾，不争取、不追问，且同一会话只回一次
     if (isRejectionMessage(hrMessage)) {
       for (const m of plainMsgs) appendHistory(uid, 'hr', m.text)
-      pushAutoReplyLog('info', 'skip', 'HR 消息为拒绝/结束语，跳过回复', {
-        uid,
-        mids,
-        text: hrMessage,
-      })
+      const lastClosingAt = lastClosingByUid.get(uid)
+      if (lastClosingAt && Date.now() - lastClosingAt < 24 * 60 * 60 * 1000) {
+        pushAutoReplyLog('info', 'skip', 'HR 消息为拒绝/结束语，本会话已收尾过，不再重复', {
+          uid,
+          mids,
+          text: hrMessage,
+        })
+        return true
+      }
+      try {
+        await sendText(uid, friend?.encryptBossId || '', CLOSING_LINE)
+        lastClosingByUid.set(uid, Date.now())
+        appendHistory(uid, 'me', CLOSING_LINE)
+        bumpReplied(1)
+        pushAutoReplyLog('info', 'reply', `HR 拒绝/结束对话，已简短收尾：${CLOSING_LINE}`, {
+          uid,
+          mids,
+          text: hrMessage,
+        })
+        await delay(1200 + Math.floor(Math.random() * 1200))
+      } catch (e) {
+        pushAutoReplyLog('error', 'reply', '拒绝收尾发送失败', { uid, error: String(e) })
+      }
       return true
     }
     if (isHrAutoMessage(hrMessage)) {
@@ -782,7 +906,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const promptContaminated = /##\s*outputformat|招呼语字符串|求职小能手/.test(
       configuredPromptText,
     )
-    const effectiveReply = promptContaminated
+    // 旧版提示词没有 action 决策结构，自动回退到默认新版提示词，保证意图识别生效
+    const promptOutdated = !/need_human/.test(configuredPromptText)
+    const useDefaultPrompt = promptContaminated || promptOutdated
+    const effectiveReply = useDefaultPrompt
       ? { ...conf.aiReply, prompt: ctx.conf.defaultFormData.aiReply.prompt }
       : conf.aiReply
     if (promptContaminated) {
@@ -790,6 +917,13 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         'warn',
         'skip',
         '检测到自动回复提示词疑似招呼语模板，已临时改用默认自动回复提示词',
+        { uid, model: conf.aiReply.model },
+      )
+    } else if (promptOutdated) {
+      pushAutoReplyLog(
+        'warn',
+        'skip',
+        '检测到自动回复提示词为旧版（缺少 action/need_human 决策），已临时改用默认新版提示词',
         { uid, model: conf.aiReply.model },
       )
     }
@@ -843,7 +977,6 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         labels: [],
       },
     }
-    const fallback = '您好，收到您的消息，我这边会尽快与您沟通，感谢～'
     const promptText = JSON.stringify(effectiveReply.prompt ?? '')
     const promptUsesHistory = promptText.includes('aiReply.history')
     const promptUsesReplies = promptText.includes('replies')
@@ -884,7 +1017,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     let reason = ''
     let aiRaw = ''
     let aiFormat = ''
-    let aiSkip = false
+    let aiAction: ReplyAction | null = null
+    let aiFailed = false
     setTaskStage('ai')
     const startAt = Date.now()
     const controller = new AbortController()
@@ -923,22 +1057,23 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       const content = await Promise.race([chatPromise, timeoutPromise])
       aiRaw = content
       const result = parseReplies(content)
-      replies = result.replies.slice(0, MAX_REPLIES_PER_TURN)
+      replies = result.replies
       reason = result.reason
       aiFormat = result.format
-      aiSkip = result.skip
-      pushAutoReplyLog('info', 'reply', `AI 返回 (耗时 ${Date.now() - startAt}ms)`, {
+      aiAction = result.action
+      pushAutoReplyLog('info', 'reply', `AI 意图识别返回 (耗时 ${Date.now() - startAt}ms)`, {
         uid,
         mids,
         elapsedMs: Date.now() - startAt,
         format: aiFormat,
-        skip: aiSkip,
+        action: aiAction,
         replies,
         reason,
         raw: aiRaw,
       })
     } catch (e) {
-      pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，改用兜底话术', {
+      aiFailed = true
+      pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，将提醒用户手动介入', {
         uid,
         mids,
         elapsedMs: Date.now() - startAt,
@@ -948,8 +1083,31 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     } finally {
       clearTimeout(abortTimer)
     }
-    if (aiSkip) {
-      // 只在代码已判定为拒绝/HR自动回复时允许跳过；普通 HR 消息一律回复
+
+    // 提醒用户介入：AI 拿不定主意 / 调用失败 / 明确需要本人处理时，一律不自动回复
+    const askHuman = (why: string) => {
+      pushNeedHumanAttention({
+        uid,
+        name: friend?.name,
+        company: friend?.brandName,
+        hrMessage,
+        reason: why,
+      })
+      pushAutoReplyLog('warn', 'need_human', `不自动回复，提醒用户介入：${why}`, {
+        uid,
+        mids,
+        reason,
+        action: aiAction,
+        raw: aiRaw,
+      })
+      // 标记本轮已处理，避免扫描重复提醒；用户手动回复后由历史检测接管
+      return true
+    }
+
+    if (aiFailed) return askHuman('AI 调用失败或超时')
+    if (aiAction === 'need_human') return askHuman(reason || 'AI 拿不定主意，需本人判断')
+    // AI 明确 skip：仅当属于拒绝/自动回复/无新内容时可以静默跳过；否则交给人
+    if (aiAction === 'skip') {
       if (isRejectionMessage(hrMessage) || isHrAutoMessage(hrMessage)) {
         pushAutoReplyLog('info', 'skip', 'AI 判断本轮无需回复，跳过', {
           uid,
@@ -959,44 +1117,64 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         })
         return true
       }
-      pushAutoReplyLog(
-        'warn',
-        'reply',
-        'AI 返回无需回复，但消息不属于拒绝/自动回复，使用兜底回复',
-        {
+      return askHuman(reason || 'AI 判断无需回复，但消息非拒绝/自动回复')
+    }
+    if (!aiAction || !replies.length) {
+      // 未给出有效意图或空回复，不再用生硬兜底话术乱回，改为提醒用户
+      return askHuman(reason || 'AI 未给出有效决策')
+    }
+
+    // 主动发简历：HR 用自然语言索要简历（非系统申请卡片）
+    if (aiAction === 'send_resume') {
+      if (!conf.resume.enable || !conf.resume.resumeId || !securityId) {
+        return askHuman('HR 索要简历，但自动发简历未启用/未选简历/缺 securityId')
+      }
+      try {
+        await sendResumeToBoss({
+          securityId,
+          encryptResumeId: conf.resume.resumeId,
+        })
+        pushAutoReplyLog('info', 'resume', `已主动发送附件简历：${conf.resume.resumeName}`, {
           uid,
           mids,
+          resumeId: conf.resume.resumeId,
           reason,
-          raw: aiRaw,
-        },
-      )
-      replies = [fallback]
-      reason = 'AI 返回空回复，使用兜底话术'
+        })
+      } catch (e) {
+        pushAutoReplyLog('error', 'resume', '主动发送简历失败', {
+          uid,
+          mids,
+          error: String(e),
+        })
+        return askHuman(`主动发送简历失败：${String(e)}`)
+      }
+      // 若有附言（如「好的，已发您附件简历～」）则一并发送
+      if (!replies.length) return true
     }
-    if (!replies.length) {
-      replies = [fallback]
-      reason = 'AI 未返回有效回复，使用兜底话术'
-      pushAutoReplyLog('warn', 'reply', 'AI 未返回有效回复，使用兜底话术', {
+
+    // 发送前二次校验：AI 调用期间用户可能已手动回复，避免重复回
+    const freshHistory = await fetchFullHistory(friend)
+    if (freshHistory.length && hasManualReplyAfterTurn(freshHistory, selfUid, msgs)) {
+      pushAutoReplyLog('info', 'skip', '发送前检测到用户已手动回复，放弃自动回复', {
+        uid,
+        mids: msgs.map((m) => m.mid),
+      })
+      return true
+    }
+
+    pushAutoReplyLog(
+      'info',
+      'reply',
+      `AI 已生成 ${replies.length} 条回复：${replies.join(' | ')}`,
+      {
         uid,
         mids,
-        elapsedMs: Date.now() - startAt,
+        action: aiAction,
+        reason,
         format: aiFormat,
-        raw: aiRaw,
-      })
-    } else {
-      pushAutoReplyLog(
-        'info',
-        'reply',
-        `AI 已生成 ${replies.length} 条回复：${replies.join(' | ')}`,
-        {
-          uid,
-          mids,
-          reason,
-          format: aiFormat,
-          elapsedMs: Date.now() - startAt,
-        },
-      )
-    }
+        elapsedMs: Date.now() - startAt,
+      },
+    )
     setTaskStage('send')
     let sent = 0
     for (const reply of replies) {
@@ -1321,9 +1499,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
             if (hrAutoSamples.length < 3) hrAutoSamples.push(lastMsg.text.slice(0, 80))
             continue
           }
+          // 拒绝/结束对话也进入 handleTurn，由它回一句简短收尾（同一会话只回一次）
           if (lastMsg && isRejectionMessage(lastMsg.text)) {
             rejectCount++
-            continue
           }
           // historyMsg 的 received===false 表示我方发送；结合 uid 找我方最大 mid
           let lastSelfMid = 0
@@ -1402,6 +1580,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       pending: pending.value.length,
       aiReplyEnable: ctx.conf.formData.aiReply.enable,
     })
+    clearNeedHumanAttention()
     refreshAutoReplyToolbar()
     void refreshReplyStats()
     flushPending()

@@ -12,6 +12,7 @@ export type AutoReplyLogAction =
   | 'reply'
   | 'batch'
   | 'error'
+  | 'need_human'
 
 export interface AutoReplyLogEntry {
   id: number
@@ -199,6 +200,17 @@ const PANEL_STYLE = `
     border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
     background: #2563eb; color: #fff; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
   }
+  .bh-ar-human-badge {
+    border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
+    background: #f59e0b; color: #111827; font-size: 12px; font-weight: 700;
+    box-shadow: 0 2px 8px rgba(0,0,0,.25); display: none;
+  }
+  .bh-ar-human-banner {
+    max-width: 420px; margin-bottom: 8px; padding: 8px 12px;
+    background: #f59e0b; color: #111827; border-radius: 6px; font-size: 12px;
+    font-weight: 600; box-shadow: 0 4px 16px rgba(0,0,0,.35); display: none;
+    line-height: 1.5; word-break: break-all;
+  }
   .bh-ar-panel {
     width: 420px; max-width: calc(100vw - 24px); margin-bottom: 8px;
     background: #111827; border: 1px solid #374151; border-radius: 8px;
@@ -226,6 +238,7 @@ const PANEL_STYLE = `
   .bh-ar-info .bh-ar-msg { color: #e5e7eb; }
   .bh-ar-warn .bh-ar-msg { color: #fbbf24; }
   .bh-ar-error .bh-ar-msg { color: #f87171; }
+  .bh-ar-need_human .bh-ar-msg { color: #fbbf24; font-weight: 600; }
   .bh-ar-empty { color: #9ca3af; padding: 12px 0; text-align: center; }
 `
 
@@ -266,6 +279,7 @@ function ensurePanel() {
   const root = document.createElement('div')
   root.className = 'bh-ar-root'
   root.innerHTML = `
+    <div class="bh-ar-human-banner" id="bh-ar-human-banner"></div>
     <div class="bh-ar-panel" id="bh-ar-panel" style="display:none">
       <div class="bh-ar-head">
         <span>自动回复日志</span>
@@ -279,6 +293,7 @@ function ensurePanel() {
     </div>
     <div class="bh-ar-bar">
       <span class="bh-ar-status" id="bh-ar-status">已停止</span>
+      <button type="button" class="bh-ar-human-badge" id="bh-ar-human-badge"></button>
       <button type="button" class="bh-ar-run" id="bh-ar-run">开始批量回复消息</button>
       <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
     </div>
@@ -302,10 +317,16 @@ function ensurePanel() {
   shadow.getElementById('bh-ar-clear')?.addEventListener('click', () => {
     void clearAutoReplyLogs()
   })
+  shadow.getElementById('bh-ar-human-badge')?.addEventListener('click', () => {
+    panelVisible = true
+    if (panel) panel.style.display = 'block'
+    renderPanel()
+  })
   ;(document.body || document.documentElement).appendChild(host)
   panelHost = host
   refreshAutoReplyToolbar()
   refreshAutoReplyStatsPanel()
+  renderNeedHumanBadge()
   if (panelVisible) renderPanel()
 }
 
@@ -337,6 +358,74 @@ export function pushAutoReplyLog(
   if (document.body) {
     ensurePanel()
     if (panelVisible) renderPanel()
+  }
+}
+
+/** 待人工介入计数（AI 拿不定主意时 +1，用户手动回复或启停时清零） */
+let needHumanCount = 0
+let needHumanBannerTimer: ReturnType<typeof setTimeout> | undefined
+
+function renderNeedHumanBadge() {
+  if (!panelHost) return
+  const badge = panelHost.shadowRoot?.getElementById('bh-ar-human-badge')
+  if (!badge) return
+  badge.textContent = needHumanCount > 0 ? `⚠ ${needHumanCount} 条待人工回复` : ''
+  badge.style.display = needHumanCount > 0 ? 'inline-block' : 'none'
+}
+
+export function clearNeedHumanAttention() {
+  needHumanCount = 0
+  renderNeedHumanBadge()
+}
+
+/**
+ * AI 拿不定主意时调用：不自动回复，醒目提醒用户本人介入。
+ * 在右下角悬浮栏显示「待人工回复」徽标与临时横幅，并写一条 need_human 日志。
+ */
+export function pushNeedHumanAttention(info: {
+  uid: number
+  name?: string
+  company?: string
+  hrMessage?: string
+  reason?: string
+}) {
+  needHumanCount++
+  pushAutoReplyLog(
+    'warn',
+    'need_human',
+    `需人工介入：${info.name || info.company || 'HR'}(uid=${info.uid})`,
+    {
+      hrMessage: info.hrMessage,
+      reason: info.reason,
+      uid: info.uid,
+    },
+  )
+  renderNeedHumanBadge()
+
+  // 用 toast 弹醒目提醒（内容脚本中 @nuxt/ui 的 toast 可能未挂载，做兜底）
+  try {
+    useToast().add({
+      color: 'warning',
+      title: `AI 拿不定主意，请手动回复「${info.name || info.company || 'HR'}」`,
+      description: info.hrMessage ? info.hrMessage.slice(0, 120) : info.reason || '',
+      duration: 0,
+    })
+  } catch {
+    // 悬浮栏徽标与横幅已提供提醒
+  }
+
+  const banner = panelHost?.shadowRoot?.getElementById('bh-ar-human-banner')
+  if (banner) {
+    const esc = (s: string) =>
+      s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+    banner.innerHTML = `⚠ 请手动回复「${esc(info.name || info.company || 'HR')}」：${esc(
+      (info.hrMessage || info.reason || '').slice(0, 100),
+    )}`
+    banner.style.display = 'block'
+    if (needHumanBannerTimer) clearTimeout(needHumanBannerTimer)
+    needHumanBannerTimer = setTimeout(() => {
+      banner.style.display = 'none'
+    }, 20_000)
   }
 }
 
