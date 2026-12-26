@@ -48,6 +48,14 @@ const resumeText = ref(
 const resumeSummary = ref(
   props.data === 'aiFiltering' ? (conf.formData.aiFiltering.resumeSummary ?? '') : '',
 )
+if (props.data === 'aiFiltering') {
+  // 简历数据直接同步到配置，确保「导出当前配置」无需先保存也能带上简历
+  watch([resumeFile, resumeText, resumeSummary], ([file, text, summary]) => {
+    conf.formData.aiFiltering.resumeFile = file
+    conf.formData.aiFiltering.resumeText = text
+    conf.formData.aiFiltering.resumeSummary = summary
+  })
+}
 const prerequisites = ref(
   props.data === 'aiReply' ? (conf.formData.aiReply.prerequisites ?? '') : '',
 )
