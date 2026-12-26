@@ -43,6 +43,12 @@ export interface FormData {
     targetRole: string
     /** 硬性排除条件，例如「数据标注、客服、销售」，命中即拒绝 */
     exclude: string
+    /** 已上传 PDF 简历的文件名 */
+    resumeFile: string
+    /** 从 PDF 提取的简历原文 */
+    resumeText: string
+    /** AI 解析后的简历摘要，优先用于岗位匹配 */
+    resumeSummary: string
   }
   aiReply: FormDataAi & {
     /** 用户配置的自动回复前提条件，例如薪资范围、仅线上面试等 */

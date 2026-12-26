@@ -173,6 +173,29 @@ const FROM_VERSION: [string, (from: Partial<FormData>) => Partial<FormData>][] =
       return from
     },
   ],
+  [
+    '20261226',
+    (from) => {
+      // 旧版默认筛选提示词补充简历匹配规则；用户自定义提示词保持原样
+      const filterText = Array.isArray(from.aiFiltering?.prompt)
+        ? from.aiFiltering.prompt
+            .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+            .join('\n')
+        : ''
+      if (
+        filterText &&
+        filterText.includes('## 硬性判断') &&
+        !filterText.includes('aiFiltering.resume')
+      ) {
+        from.aiFiltering = {
+          ...defaultFormData.aiFiltering,
+          ...from.aiFiltering,
+          prompt: jsonClone(defaultFormData.aiFiltering.prompt),
+        }
+      }
+      return from
+    },
+  ],
 ]
 
 export const useConf = () => {

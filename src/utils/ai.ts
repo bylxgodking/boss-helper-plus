@@ -1,5 +1,8 @@
 import { ALL, parse } from 'partial-json'
 
+/** 简历文本送入 AI 的最大字符数，避免提示词过长 */
+export const RESUME_MAX_CHARS = 12000
+
 export function parseGptJson<T = any>(json: string): Partial<T> | null {
   const match = json.match(/```json(.+?)```/s)
   if (match && match[1]) {

@@ -1,4 +1,4 @@
-import { renderTemplate } from '@/utils/ai'
+import { RESUME_MAX_CHARS, renderTemplate } from '@/utils/ai'
 import type { HelperContext } from '~/composables/useHelper'
 
 import { sameCompanyKey, sameHrKey } from '../../entrypoints/boss/requests'
@@ -331,10 +331,13 @@ export class TaskRegistry<C extends HelperContext<C, T, S>, T, S = {}> {
       }
       return async (ctx, data) => {
         const conf = ctx.helper.conf.formData.aiFiltering
+        const resume = (conf.resumeSummary || conf.resumeText || '')
+          .trim()
+          .slice(0, RESUME_MAX_CHARS)
         const content = await ctx.helper.chatModel
           .chat('filtering', {
             ...data,
-            aiFiltering: { targetRole: conf.targetRole, exclude: conf.exclude },
+            aiFiltering: { targetRole: conf.targetRole, exclude: conf.exclude, resume },
           } as any)
           .then((r) => r.text)
         const { message, rating, reject } = parseFiltering(content)

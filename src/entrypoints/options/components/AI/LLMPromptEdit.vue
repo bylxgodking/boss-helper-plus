@@ -16,9 +16,11 @@ import type { JobData } from '@/composables/useHelper'
 import { useModel } from '@/composables/useModel'
 import { counter } from '@/message'
 import type { Prompt } from '@/types/formData'
+import { RESUME_MAX_CHARS } from '@/utils/ai'
 import { logger } from '@/utils/logger'
 
 import GreetingImages from './GreetingImages.vue'
+import ResumePdfUpload from './ResumePdfUpload.vue'
 
 const PROMPT_TEST_JOBS_KEY = 'local:prompt-test-jobs'
 
@@ -37,6 +39,15 @@ const targetRole = ref(
   props.data === 'aiFiltering' ? (conf.formData.aiFiltering.targetRole ?? '') : '',
 )
 const exclude = ref(props.data === 'aiFiltering' ? (conf.formData.aiFiltering.exclude ?? '') : '')
+const resumeFile = ref(
+  props.data === 'aiFiltering' ? (conf.formData.aiFiltering.resumeFile ?? '') : '',
+)
+const resumeText = ref(
+  props.data === 'aiFiltering' ? (conf.formData.aiFiltering.resumeText ?? '') : '',
+)
+const resumeSummary = ref(
+  props.data === 'aiFiltering' ? (conf.formData.aiFiltering.resumeSummary ?? '') : '',
+)
 const prerequisites = ref(
   props.data === 'aiReply' ? (conf.formData.aiReply.prerequisites ?? '') : '',
 )
@@ -67,7 +78,14 @@ function draftSnapshot() {
     model: currentModel.value,
     prompt: jsonClone(message.value),
     ...(props.data === 'aiFiltering'
-      ? { score: score.value, targetRole: targetRole.value, exclude: exclude.value }
+      ? {
+          score: score.value,
+          targetRole: targetRole.value,
+          exclude: exclude.value,
+          resumeFile: resumeFile.value,
+          resumeText: resumeText.value,
+          resumeSummary: resumeSummary.value,
+        }
       : {}),
     ...(props.data === 'aiReply' ? { prerequisites: prerequisites.value } : {}),
     ...(props.data === 'aiGreeting'
@@ -311,7 +329,15 @@ async function testJob() {
               rawData: null,
               state: {},
               ...(props.data === 'aiFiltering'
-                ? { aiFiltering: { targetRole: targetRole.value, exclude: exclude.value } }
+                ? {
+                    aiFiltering: {
+                      targetRole: targetRole.value,
+                      exclude: exclude.value,
+                      resume: (resumeSummary.value || resumeText.value || '')
+                        .trim()
+                        .slice(0, RESUME_MAX_CHARS),
+                    },
+                  }
                 : {}),
             },
             {
@@ -377,6 +403,9 @@ async function savePrompt(options?: { silent?: boolean } | Event): Promise<boole
     conf.formData[props.data].score = draft.score!
     conf.formData.aiFiltering.targetRole = draft.targetRole!
     conf.formData.aiFiltering.exclude = draft.exclude!
+    conf.formData.aiFiltering.resumeFile = draft.resumeFile!
+    conf.formData.aiFiltering.resumeText = draft.resumeText!
+    conf.formData.aiFiltering.resumeSummary = draft.resumeSummary!
   }
   if (props.data === 'aiReply') {
     conf.formData.aiReply.prerequisites = draft.prerequisites!
@@ -434,6 +463,12 @@ const testModelRef = useTemplateRef('testModel')
             class="w-full"
           />
         </UFormField>
+        <ResumePdfUpload
+          v-model:file-name="resumeFile"
+          v-model:text="resumeText"
+          v-model:summary="resumeSummary"
+          :model="currentModel"
+        />
       </div>
       <UFormField
         v-if="data === 'aiReply'"
