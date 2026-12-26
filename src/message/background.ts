@@ -48,33 +48,44 @@ export class BackgroundCounter {
   > {
     const cookie = await browser.cookies.get({ name: 'bst', url: 'https://www.zhipin.com' })
     if (!cookie?.value) throw new Error('未登录 BOSS 或无法读取 bst，请先在网页登录 BOSS 直聘')
-    const res: {
-      code: number
-      message: string
-      zpData?: {
-        attachmentList?: Array<{
-          resumeId: string
-          showName: string
-          fileName: string
-          resumeSize: number
-          suffixName: string
-          cvId?: string
-        }>
-      }
-    } = await fetch('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json', {
-      headers: { Zp_token: cookie.value },
-      credentials: 'include',
-      signal: AbortSignal.timeout(10_000),
-    }).then((r) => r.json())
-    if (res.code !== 0) throw new Error(`获取简历列表失败:${res.message}`)
-    return (res.zpData?.attachmentList ?? []).map((item) => ({
-      resumeId: item.resumeId,
-      showName: item.showName || item.fileName || '未命名简历',
-      fileName: item.fileName || '',
-      resumeSize: item.resumeSize,
-      suffixName: item.suffixName || '',
-      cvId: item.cvId,
-    }))
+    const headers = {
+      Zp_token: cookie.value,
+      'x-requested-with': 'XMLHttpRequest',
+      accept: 'application/json, text/plain, */*',
+    }
+    const fetchList = (url: string) =>
+      fetch(url, {
+        headers,
+        credentials: 'include',
+        signal: AbortSignal.timeout(10_000),
+      }).then((r) => r.json())
+
+    const normalize = (raw: any[]) =>
+      (Array.isArray(raw) ? raw : []).map((item) => {
+        const encryptResumeId = String(item?.encryptResumeId ?? item?.resumeId ?? '')
+        return {
+          resumeId: encryptResumeId,
+          showName: item?.showName || item?.fileName || '未命名简历',
+          fileName: item?.fileName || '',
+          resumeSize: item?.resumeSize,
+          suffixName: item?.suffixName || '',
+          cvId: item?.cvId,
+        }
+      })
+
+    const checkboxRes = await fetchList(
+      'https://www.zhipin.com/wapi/zpgeek/resume/attachment/checkbox.json?from=2',
+    )
+    const checkboxList = normalize(
+      checkboxRes?.zpData?.attachmentList ?? checkboxRes?.zpData?.resumeList,
+    )
+    if (checkboxRes?.code === 0 && checkboxList.length) return checkboxList
+
+    const sidebarRes = await fetchList('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json')
+    if (sidebarRes?.code !== 0) {
+      throw new Error(`获取简历列表失败:${checkboxRes?.message || sidebarRes?.message}`)
+    }
+    return normalize(sidebarRes?.zpData?.attachmentList)
   }
   async request(args: {
     url: string

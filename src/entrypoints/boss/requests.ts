@@ -300,6 +300,7 @@ export async function uploadImage(securityId: string, file: File) {
 
 export interface BossResumeAttachment {
   resumeId: string
+  encryptResumeId?: string
   showName: string
   fileName: string
   resumeSize: number
@@ -307,33 +308,115 @@ export interface BossResumeAttachment {
   cvId?: string
 }
 
-/** 获取当前账号的附件简历列表（同源接口，已实机验证 zpData.attachmentList） */
+function normalizeResumeList(raw: any[]): BossResumeAttachment[] {
+  return (Array.isArray(raw) ? raw : []).map((item) => {
+    const encryptResumeId = String(item?.encryptResumeId ?? item?.resumeId ?? '')
+    return {
+      // resumeId 统一存 encryptResumeId，供 exchange/request 直接发送
+      resumeId: encryptResumeId,
+      encryptResumeId,
+      showName: item?.showName || item?.fileName || '未命名简历',
+      fileName: item?.fileName || '',
+      resumeSize: item?.resumeSize,
+      suffixName: item?.suffixName || '',
+      cvId: item?.cvId,
+    }
+  })
+}
+
+/** 发简历弹窗同源请求头 */
+function resumeExchangeHeaders(token: string): Record<string, string> {
+  return {
+    zp_token: token,
+    'x-requested-with': 'XMLHttpRequest',
+    accept: 'application/json, text/plain, */*',
+    'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+    origin: 'https://www.zhipin.com',
+    referer: 'https://www.zhipin.com/web/geek/chat?ka=header-message',
+  }
+}
+
+/** 获取当前账号的附件简历列表（发简历弹窗同源接口 checkbox.json?from=2，失败回退 sidebar.json） */
 export async function getResumeList(): Promise<BossResumeAttachment[]> {
   const token = window?.Cookie.get('bst')
   if (!token) throw new Error('没有获取到token，请刷新BOSS页面重试')
-  const res: {
-    code: number
-    message: string
-    zpData?: { attachmentList?: BossResumeAttachment[] }
-  } = await fetch('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json', {
-    headers: { Zp_token: token },
-    credentials: 'include',
+  const fetchList = (url: string) =>
+    fetch(url, {
+      headers: {
+        Zp_token: token,
+        'x-requested-with': 'XMLHttpRequest',
+        accept: 'application/json, text/plain, */*',
+      },
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+    }).then((r) => r.json())
+
+  const checkboxRes = await fetchList(
+    'https://www.zhipin.com/wapi/zpgeek/resume/attachment/checkbox.json?from=2',
+  )
+  const checkboxList = normalizeResumeList(
+    checkboxRes?.zpData?.attachmentList ?? checkboxRes?.zpData?.resumeList,
+  )
+  if (checkboxRes?.code === 0 && checkboxList.length) return checkboxList
+
+  const sidebarRes = await fetchList('https://www.zhipin.com/wapi/zpgeek/resume/sidebar.json')
+  if (sidebarRes?.code !== 0) {
+    throw new Error(`获取简历列表失败:${checkboxRes?.message || sidebarRes?.message}`)
+  }
+  return normalizeResumeList(sidebarRes?.zpData?.attachmentList)
+}
+
+/**
+ * 主动给 BOSS 发送附件简历（发简历按钮真实流程）。
+ * 1) POST exchange/test 前置探测（securityId + type=3 + friendSource=0）
+ * 2) POST exchange/request 发送（securityId + type=3 + encryptResumeId + mid=''）
+ */
+export async function sendResumeToBoss(data: {
+  securityId: string
+  encryptResumeId: string
+}): Promise<void> {
+  const token = window?.Cookie.get('bst')
+  if (!token) throw new Error('没有获取到token，无法发送简历')
+  const common = {
+    method: 'POST' as const,
+    headers: resumeExchangeHeaders(token),
+    credentials: 'include' as const,
     signal: AbortSignal.timeout(10_000),
-  }).then((r) => r.json())
-  if (res.code !== 0) throw new Error(`获取简历列表失败:${res.message}`)
-  return (res.zpData?.attachmentList ?? []).map((item) => ({
-    resumeId: item.resumeId,
-    showName: item.showName || item.fileName || '未命名简历',
-    fileName: item.fileName || '',
-    resumeSize: item.resumeSize,
-    suffixName: item.suffixName || '',
-    cvId: item.cvId,
-  }))
+  }
+
+  // 前置探测：尽力而为，不因探测失败阻断真正发送
+  try {
+    const testBody = new URLSearchParams({
+      securityId: data.securityId,
+      type: '3',
+      friendSource: '0',
+    })
+    await fetch('https://www.zhipin.com/wapi/zpchat/exchange/test', {
+      ...common,
+      body: testBody.toString(),
+    }).then((r) => r.json())
+  } catch (e) {
+    logger.warn('发简历前置探测失败，继续尝试发送', e)
+  }
+
+  const body = new URLSearchParams({
+    securityId: data.securityId,
+    type: '3',
+    encryptResumeId: data.encryptResumeId,
+    mid: '',
+  })
+  const res: { code: number; message?: string } = await fetch(
+    'https://www.zhipin.com/wapi/zpchat/exchange/request',
+    { ...common, body: body.toString() },
+  ).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`发送简历失败:${res.message ?? res.code}`)
 }
 
 /**
  * 同意 HR 的附件简历索要并发送指定简历（type=4）。
  * 触发条件：MQTT 收到 body.type===7 且文本含「我想要一份您的附件简历，您是否同意」。
+ * 真实流程：1) POST exchange/testAccept 前置探测（mid&type=4&securityId）
+ *           2) POST exchange/accept 同意并发送（securityId&type=4&mid&scene=&encryptResumeId）
  */
 export async function acceptResumeRequest(data: {
   securityId: string
@@ -342,25 +425,40 @@ export async function acceptResumeRequest(data: {
 }): Promise<void> {
   const token = window?.Cookie.get('bst')
   if (!token) throw new Error('没有获取到token，无法发送简历')
-  const body = new URLSearchParams()
-  body.append('securityId', data.securityId)
-  body.append('type', '4')
-  body.append('mid', data.mid)
-  body.append('encryptResumeId', data.encryptResumeId)
-  const res: { code: number; message: string } = await fetch(
+  const common = {
+    method: 'POST' as const,
+    headers: resumeExchangeHeaders(token),
+    credentials: 'include' as const,
+    signal: AbortSignal.timeout(10_000),
+  }
+
+  // 前置探测：尽力而为，不因探测失败阻断真正同意
+  try {
+    const testBody = new URLSearchParams({
+      mid: data.mid,
+      type: '4',
+      securityId: data.securityId,
+    })
+    await fetch('https://www.zhipin.com/wapi/zpchat/exchange/testAccept', {
+      ...common,
+      body: testBody.toString(),
+    }).then((r) => r.json())
+  } catch (e) {
+    logger.warn('同意简历前置探测失败，继续尝试同意', e)
+  }
+
+  const body = new URLSearchParams({
+    securityId: data.securityId,
+    type: '4',
+    mid: data.mid,
+    scene: '',
+    encryptResumeId: data.encryptResumeId,
+  })
+  const res: { code: number; message?: string } = await fetch(
     'https://www.zhipin.com/wapi/zpchat/exchange/accept',
-    {
-      method: 'POST',
-      headers: {
-        Zp_token: token,
-        'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-      },
-      body: body.toString(),
-      credentials: 'include',
-      signal: AbortSignal.timeout(10_000),
-    },
+    { ...common, body: body.toString() },
   ).then((r) => r.json())
-  if (res.code !== 0) throw new Error(`发送简历失败:${res.message}`)
+  if (res.code !== 0) throw new Error(`发送简历失败:${res.message ?? res.code}`)
 }
 
 export interface BossGeekFriend {
