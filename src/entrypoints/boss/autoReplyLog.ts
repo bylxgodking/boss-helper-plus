@@ -138,9 +138,13 @@ export function refreshAutoReplyStatsPanel() {
 }
 
 export function setAutoReplyStats(stats: Partial<AutoReplyStats>) {
-  autoReplyStats.value = { ...autoReplyStats.value, ...stats }
+  const prev = autoReplyStats.value
+  const next = { ...prev, ...stats }
+  autoReplyStats.value = next
   refreshAutoReplyStatsPanel()
-  void counter.storageSet(STATS_VIEW_KEY, autoReplyStats.value).catch(() => {})
+  // 数值未变化时不重复写存储（5 秒一次同步，避免无谓开销）
+  if (prev.remaining === next.remaining && prev.replied === next.replied) return
+  void counter.storageSet(STATS_VIEW_KEY, next).catch(() => {})
 }
 
 export async function loadAutoReplyStats() {
@@ -775,13 +779,13 @@ export function pushNeedHumanAttention(info: {
   )
   renderNeedHumanBadge()
 
-  // 用 toast 弹醒目提醒（内容脚本中 @nuxt/ui 的 toast 可能未挂载，做兜底）
+  // 仅弹出可自动消失的提醒，不阻塞也不暂停自动回复队列；AI 继续处理其他会话
   try {
     useToast().add({
       color: 'warning',
-      title: `AI 拿不定主意，请手动回复「${info.name || info.company || 'HR'}」`,
+      title: `需人工回复「${info.name || info.company || 'HR'}」（AI 已跳过，继续处理其他消息）`,
       description: info.hrMessage ? info.hrMessage.slice(0, 120) : info.reason || '',
-      duration: 0,
+      duration: 8000,
     })
   } catch {
     // 悬浮栏徽标与横幅已提供提醒
@@ -793,12 +797,12 @@ export function pushNeedHumanAttention(info: {
       s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
     banner.innerHTML = `⚠ 请手动回复「${esc(info.name || info.company || 'HR')}」：${esc(
       (info.hrMessage || info.reason || '').slice(0, 100),
-    )}`
+    )}（AI 已跳过该会话，继续处理其他消息）`
     banner.style.display = 'block'
     if (needHumanBannerTimer) clearTimeout(needHumanBannerTimer)
     needHumanBannerTimer = setTimeout(() => {
       banner.style.display = 'none'
-    }, 20_000)
+    }, 10_000)
   }
 }
 

@@ -301,12 +301,19 @@ function isWaitingConversation(friend: BossGeekFriend, inbox?: any): boolean {
 /** 从聊天页 DOM 抓可见会话的未读名称（虚拟滚动仅覆盖可见区，用于补充） */
 function collectPageUnreadNames(): Set<string> {
   const names = new Set<string>()
-  document.querySelectorAll('.user-list .friend-content').forEach((el) => {
-    const badge = el.querySelector('.notice-badge')
-    if (!badge || !(badge.textContent || '').trim()) return
-    const name = el.querySelector('.name-text')?.textContent?.trim()
-    if (name) names.add(name)
-  })
+  document
+    .querySelectorAll('.user-list-content .friend-content, .user-list .friend-content')
+    .forEach((el) => {
+      const badge = Array.from(
+        el.querySelectorAll('.notice-badge, .badge-count, .unread-count'),
+      ).find((b) => {
+        const s = getComputedStyle(b)
+        return s.display !== 'none' && s.visibility !== 'hidden'
+      })
+      if (!badge) return
+      const name = el.querySelector('.name-text')?.textContent?.trim()
+      if (name) names.add(name)
+    })
   return names
 }
 
@@ -430,45 +437,81 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     setAutoReplyStats({ replied: repliedToday })
   }
 
+  /** 从 BOSS 页面读取真实未读数：左侧「未读(N)」标签 + 会话列表红点徽标，取较大者 */
   function collectPageUnreadTotal(): number {
-    let total = 0
-    document.querySelectorAll('.user-list .friend-content .notice-badge').forEach((el) => {
+    let labelTotal = 0
+    document.querySelectorAll('.label-list li .label-name, .label-list .label-name').forEach((el) => {
       const txt = (el.textContent || '').trim()
-      if (!txt) return
-      const n = parseInt(txt, 10)
-      total += Number.isFinite(n) && n > 0 ? n : 1
+      if (!txt.startsWith('未读')) return
+      const m = txt.match(/(\d+)/)
+      if (m?.[1]) labelTotal = Math.max(labelTotal, parseInt(m[1], 10) || 0)
     })
-    return total
+    let badgeTotal = 0
+    document
+      .querySelectorAll('.user-list-content .friend-content, .user-list .friend-content')
+      .forEach((card) => {
+        const badge = Array.from(
+          card.querySelectorAll('.notice-badge, .badge-count, .unread-count'),
+        ).find((el) => {
+          const s = getComputedStyle(el)
+          return s.display !== 'none' && s.visibility !== 'hidden'
+        })
+        if (!badge) return
+        const digits = (badge.textContent || '').replace(/\D/g, '')
+        badgeTotal += digits ? parseInt(digits, 10) || 1 : 1 // 纯红点无数字按 1 条计
+      })
+    return Math.max(labelTotal, badgeTotal)
+  }
+
+  /** 本地队列里尚未处理的 HR 消息数（BOSS 页面红点延迟时的兜底，反映真实积压） */
+  function collectLocalQueuedCount(): number {
+    let n = pending.value.length
+    for (const list of turnBuffers.values()) n += list.length
+    for (const task of turnStack) n += task.msgs.length
+    if (activeTask) n += activeTask.msgs.length
+    return n
+  }
+
+  /** 零网络开销地同步「剩余未回」与今日已回（取接口/页面红点/本地队列三者最大值） */
+  function syncStatsFromDom(apiUnread = 0) {
+    const remaining = Math.max(apiUnread, collectPageUnreadTotal(), collectLocalQueuedCount())
+    setAutoReplyStats({ remaining, replied: repliedToday, updatedAt: Date.now() })
   }
 
   /** 刷新顶部统计：剩余未回（未读消息数）与今日已回 */
   async function refreshReplyStats() {
-    if (statsRefreshing || scanning) return
+    // 扫描期间不再直接放弃：扫描可能持续数分钟，之前导致统计长期停在 0
+    if (statsRefreshing) return
     statsRefreshing = true
     try {
-      let remaining = 0
+      let apiUnread = 0
       const seen = new Set<string>()
       try {
-        // 只拉收件箱第 1 页，降低 60 秒轮询对 BOSS 接口的压力，避免触发风控/断连
-        const list = await getGeekChatInbox(1)
-        for (const it of list ?? []) {
-          const key = it?.encryptBossId
-            ? String(it.encryptBossId)
-            : it?.uid != null
-              ? `uid:${it.uid}`
-              : it?.friendId != null
-                ? `uid:${it.friendId}`
-                : ''
-          if (!key || seen.has(key)) continue
-          seen.add(key)
-          remaining += Number(it?.unreadMsgCount ?? it?.unreadCount ?? 0) || 0
+        // 拉前几页收件箱，避免只查第 1 页漏掉未读；BOSS 接口 unreadMsgCount 常为 0，仅作补充
+        for (let page = 1; page <= 3; page++) {
+          const list = await getGeekChatInbox(page)
+          if (!Array.isArray(list) || !list.length) break
+          let fresh = 0
+          for (const it of list) {
+            const key = it?.encryptBossId
+              ? String(it.encryptBossId)
+              : it?.uid != null
+                ? `uid:${it.uid}`
+                : it?.friendId != null
+                  ? `uid:${it.friendId}`
+                  : ''
+            if (!key || seen.has(key)) continue
+            seen.add(key)
+            fresh++
+            apiUnread +=
+              Number(it?.unreadMsgCount ?? it?.unreadCount ?? (it as any)?.unreadNum ?? 0) || 0
+          }
+          if (fresh === 0 || list.length < 100) break
         }
       } catch {
         // 收件箱失败时用聊天页 DOM 未读徽标兜底
       }
-      const domTotal = collectPageUnreadTotal()
-      if (remaining === 0 && domTotal > 0) remaining = domTotal
-      setAutoReplyStats({ remaining, replied: repliedToday, updatedAt: Date.now() })
+      syncStatsFromDom(apiUnread)
     } finally {
       statsRefreshing = false
     }
@@ -1169,14 +1212,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         hrMessage,
         reason: why,
       })
-      pushAutoReplyLog('warn', 'need_human', `不自动回复，提醒用户介入：${why}`, {
+      pushAutoReplyLog('warn', 'need_human', `已跳过该会话并提醒用户介入（AI 继续处理其他消息）：${why}`, {
         uid,
         mids,
         reason,
         action: aiAction,
         raw: aiRaw,
       })
-      // 标记本轮已处理，避免扫描重复提醒；用户手动回复后由历史检测接管
+      // 仅跳过本轮，不暂停/停止队列；标记已处理避免重复提醒，后续新消息仍会正常进入队列
       return true
     }
 
@@ -1368,6 +1411,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pushAutoReplyLog('error', 'error', '回复队列异常', { error: String(e) })
       } finally {
         if (gen === processorGen) processorRunning = false
+        syncStatsFromDom()
       }
     })()
   }
@@ -1426,6 +1470,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       }
       void savePending()
       refreshAutoReplyToolbar()
+      syncStatsFromDom()
       if (source === 'live') {
         pushAutoReplyLog('info', 'batch', '已停止回复，消息加入积压队列', { mid: msg.mid })
       }
@@ -1441,6 +1486,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       msg.fromUid,
       setTimeout(() => flushTurn(msg.fromUid), source === 'backlog' ? 0 : TURN_MERGE_MS),
     )
+    syncStatsFromDom()
   }
 
   /** 把停止期间积压的消息按 HR 合并成一次对话处理 */
@@ -1468,6 +1514,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       return await scanBacklogInner()
     } finally {
       scanning = false
+      // 扫描结束后再刷新统计（此时 scanning=false，避免被跳过）
+      syncStatsFromDom()
+      void refreshReplyStats()
     }
   }
 
@@ -1728,6 +1777,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       pending: pending.value.length,
     })
     refreshAutoReplyToolbar()
+    syncStatsFromDom()
   }
 
   init = Promise.all([loadProcessed(), loadPending(), loadRunning(), loadRepliedStats()]).then(
@@ -1757,7 +1807,12 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     },
   )
 
-  // 顶部统计每 60 秒刷新一次（剩余未回 / 今日已回）
+  // 页面红点/本地队列每 5 秒同步一次，保证「剩余未回」实时准确且零接口压力
+  setInterval(() => {
+    syncStatsFromDom()
+  }, 5000)
+
+  // 顶部统计每 60 秒带接口再校准一次（剩余未回 / 今日已回）
   setInterval(() => {
     void refreshReplyStats()
   }, STATS_REFRESH_MS)
