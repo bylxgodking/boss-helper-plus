@@ -104,7 +104,9 @@ const DETAIL_KEY_LABEL: Record<string, string> = {
 const STAGE_LABEL: Record<string, string> = {
   queued: '排队中',
   getFriend: '获取联系人',
+  fullHistory: '读取聊天记录',
   jobInfo: '获取岗位信息',
+  ensureJobInfo: '获取岗位信息',
   ai: '调用AI',
   send: '发送消息',
 }
@@ -172,10 +174,18 @@ let panelVisible = false
 export interface AutoReplyToolbarState {
   running: boolean
   pending: number
+  /** 当前正在处理的会话（AI 正在回复的对象） */
+  active?: {
+    uid: number
+    name: string
+    stage: string
+    startedAt: number
+  } | null
 }
 
 let toolbarGetState: (() => AutoReplyToolbarState) | null = null
 let toolbarOnToggle: (() => void) | null = null
+let toolbarTickTimer: ReturnType<typeof setInterval> | undefined
 
 /** 由自动回复控制器注册状态与启停回调，供右下角悬浮栏渲染按钮 */
 export function registerAutoReplyToolbar(
@@ -185,6 +195,12 @@ export function registerAutoReplyToolbar(
   toolbarGetState = getState
   toolbarOnToggle = onToggle
   refreshAutoReplyToolbar()
+  // 处理中每秒刷新耗时，让用户看到进度、不会误以为卡死
+  if (!toolbarTickTimer) {
+    toolbarTickTimer = setInterval(() => {
+      if (toolbarGetState?.().active) refreshAutoReplyToolbar()
+    }, 1000)
+  }
 }
 
 export function refreshAutoReplyToolbar() {
@@ -193,16 +209,28 @@ export function refreshAutoReplyToolbar() {
   const runBtn = shadow?.getElementById('bh-ar-run')
   const status = shadow?.getElementById('bh-ar-status')
   if (!runBtn || !status || !toolbarGetState) return
-  const { running, pending } = toolbarGetState()
+  const { running, pending, active } = toolbarGetState()
   runBtn.textContent = running ? '停止回复消息' : '开始批量回复消息'
   runBtn.className = running ? 'bh-ar-run running' : 'bh-ar-run'
-  status.textContent = running
-    ? pending > 0
-      ? `回复中 · 队列 ${pending}`
-      : '回复中'
-    : pending > 0
-      ? `已停止 · 积压 ${pending} 条`
-      : '已停止'
+  if (running && active) {
+    const elapsed = Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))
+    const stage = STAGE_LABEL[active.stage] || '处理中'
+    const queue = pending > 0 ? ` · 队列 ${pending}` : ''
+    const slowHint = elapsed >= 45 ? ' · 耗时较长，超时将自动重试' : ''
+    status.textContent = `AI 正在回复「${active.name}」的消息 · ${stage} · 已用 ${elapsed}s${queue}${slowHint}`
+    status.title = status.textContent
+    status.className = elapsed >= 45 ? 'bh-ar-status active slow' : 'bh-ar-status active'
+  } else {
+    status.textContent = running
+      ? pending > 0
+        ? `回复中 · 队列 ${pending}`
+        : '回复中 · 等待新消息'
+      : pending > 0
+        ? `已停止 · 积压 ${pending} 条`
+        : '已停止'
+    status.title = ''
+    status.className = 'bh-ar-status'
+  }
 }
 
 function formatTime(date = new Date()): string {
@@ -366,8 +394,24 @@ const PANEL_STYLE = `
   }
   .bh-ar-run.running { background: #dc2626; }
   .bh-ar-status {
-    color: #e5e7eb; font-size: 11px; padding: 2px 6px; border-radius: 10px;
+    color: #e5e7eb; font-size: 11px; padding: 2px 8px; border-radius: 10px;
     background: rgba(17,24,39,.85); box-shadow: 0 2px 8px rgba(0,0,0,.25);
+    max-width: min(520px, calc(100vw - 24px)); overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .bh-ar-status.active {
+    color: #bfdbfe; background: rgba(30,64,175,.9); font-weight: 600;
+  }
+  .bh-ar-status.active::before {
+    content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px;
+    border-radius: 50%; background: #60a5fa; vertical-align: middle;
+    animation: bh-ar-pulse 1.2s ease-in-out infinite;
+  }
+  .bh-ar-status.active.slow { color: #fde68a; background: rgba(146,64,14,.92); }
+  .bh-ar-status.active.slow::before { background: #fbbf24; }
+  @keyframes bh-ar-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .35; transform: scale(.7); }
   }
   .bh-ar-toggle {
     border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;

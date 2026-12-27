@@ -370,6 +370,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     if (activeTask) {
       activeTask.stage = stage
       activeTask.stageAt = Date.now()
+      refreshAutoReplyToolbar()
     }
   }
 
@@ -611,7 +612,18 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   mountAutoReplyLogPanel()
 
   registerAutoReplyToolbar(
-    () => ({ running: running.value, pending: pending.value.length }),
+    () => ({
+      running: running.value,
+      pending: pending.value.length,
+      active: activeTask
+        ? {
+            uid: activeTask.uid,
+            name: describeContact(activeTask.uid) || `uid=${activeTask.uid}`,
+            stage: activeTask.stage,
+            startedAt: activeTask.startedAt,
+          }
+        : null,
+    }),
     () => {
       if (running.value) stop()
       else void start()
@@ -738,7 +750,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     try {
       const list = await getGeekFriendList([uid])
       const friend = list.find((f) => Number(f.uid) === uid)
-      if (friend) friends.set(uid, friend)
+      if (friend) {
+        friends.set(uid, friend)
+        refreshAutoReplyToolbar()
+      }
       return friend
     } catch (e) {
       pushAutoReplyLog('warn', 'init', '获取联系人信息失败', { uid, error: String(e) })
@@ -1316,6 +1331,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         while (running.value && turnStack.length > 0 && gen === processorGen) {
           const task = turnStack.pop()!
           activeTask = task
+          refreshAutoReplyToolbar()
           try {
             if (!running.value) {
               task.msgs.forEach((m) => {
@@ -1342,7 +1358,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
               task.msgs.forEach((m) => seenMids.delete(m.mid))
             }
           } finally {
-            if (activeTask === task) activeTask = null
+            if (activeTask === task) {
+              activeTask = null
+              refreshAutoReplyToolbar()
+            }
           }
         }
       } catch (e) {
