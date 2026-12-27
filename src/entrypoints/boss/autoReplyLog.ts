@@ -3,6 +3,15 @@ import { ref } from 'vue'
 import { counter } from '@/message'
 import { logger } from '@/utils/logger'
 
+import {
+  agentBoardMount,
+  agentBoardPushEvent,
+  agentBoardSetSystem,
+  agentBoardToggle,
+  isDebugMode,
+  toggleDebugMode,
+} from './agentBoard'
+
 export type AutoReplyLogLevel = 'info' | 'warn' | 'error'
 export type AutoReplyLogAction =
   | 'init'
@@ -246,7 +255,8 @@ function formatTime(date = new Date()): string {
 
 function stringifyDetail(detail?: unknown): string | undefined {
   if (detail == null) return undefined
-  const MAX_DETAIL = 4000
+  // 调试模式下不截断，完整保留 AI 原始返回 / 协议帧 / 诊断快照
+  const MAX_DETAIL = isDebugMode() ? 200_000 : 4000
   if (typeof detail === 'string') return detail.slice(0, MAX_DETAIL)
   try {
     const text = JSON.stringify(detail, (_k, v) =>
@@ -421,6 +431,16 @@ const PANEL_STYLE = `
     border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
     background: #2563eb; color: #fff; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
   }
+  .bh-ar-board {
+    border: 1px solid #38bdf8; border-radius: 16px; padding: 6px 12px; cursor: pointer;
+    background: #0c4a6e; color: #e0f2fe; font-size: 12px; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .bh-ar-debug {
+    border: 1px solid #475569; border-radius: 16px; padding: 6px 10px; cursor: pointer;
+    background: #1e293b; color: #cbd5e1; font-size: 12px; box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .bh-ar-debug.active { border-color: #a78bfa; background: #4c1d95; color: #ede9fe; }
   .bh-ar-human-badge {
     border: 0; border-radius: 16px; padding: 6px 12px; cursor: pointer;
     background: #f59e0b; color: #111827; font-size: 12px; font-weight: 700;
@@ -645,7 +665,9 @@ function ensurePanel() {
     <div class="bh-ar-bar">
       <span class="bh-ar-status" id="bh-ar-status">已停止</span>
       <button type="button" class="bh-ar-human-badge" id="bh-ar-human-badge"></button>
+      <button type="button" class="bh-ar-debug" id="bh-ar-debug">🐞 调试</button>
       <button type="button" class="bh-ar-run" id="bh-ar-run">开始批量回复消息</button>
+      <button type="button" class="bh-ar-board" id="bh-ar-board">Agent 看板</button>
       <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
     </div>
   `
@@ -654,6 +676,21 @@ function ensurePanel() {
   const panel = shadow.getElementById('bh-ar-panel')
   shadow.getElementById('bh-ar-run')?.addEventListener('click', () => {
     toolbarOnToggle?.()
+  })
+  const debugBtn = shadow.getElementById('bh-ar-debug')
+  const syncDebug = () => {
+    if (!debugBtn) return
+    const on = isDebugMode()
+    debugBtn.textContent = on ? '🐞 调试中' : '🐞 调试'
+    debugBtn.className = on ? 'bh-ar-debug active' : 'bh-ar-debug'
+  }
+  debugBtn?.addEventListener('click', () => {
+    toggleDebugMode()
+    syncDebug()
+  })
+  syncDebug()
+  shadow.getElementById('bh-ar-board')?.addEventListener('click', () => {
+    agentBoardToggle()
   })
   const toggle = shadow.getElementById('bh-ar-toggle')
   toggle?.addEventListener('click', () => {
@@ -732,6 +769,13 @@ export function pushAutoReplyLog(
   else if (level === 'warn') logger.warn(prefix, logDetail)
   else logger.info(prefix, logDetail)
 
+  // 同步到 Agent 实时看板的事件流（调试模式带完整 detail）
+  agentBoardPushEvent(
+    level,
+    `[${ACTION_LABEL[action] || action}] ${message}`,
+    entry.detail,
+  )
+
   if (document.body) {
     ensurePanel()
     if (panelVisible) renderPanel()
@@ -753,6 +797,7 @@ function renderNeedHumanBadge() {
 export function clearNeedHumanAttention() {
   needHumanCount = 0
   renderNeedHumanBadge()
+  agentBoardSetSystem({ needHuman: 0 })
 }
 
 /**
@@ -767,6 +812,7 @@ export function pushNeedHumanAttention(info: {
   reason?: string
 }) {
   needHumanCount++
+  agentBoardSetSystem({ needHuman: needHumanCount })
   pushAutoReplyLog(
     'warn',
     'need_human',
@@ -807,6 +853,7 @@ export function pushNeedHumanAttention(info: {
 }
 
 export function mountAutoReplyLogPanel() {
+  agentBoardMount()
   void loadAutoReplyLogs().then(() => {
     void loadResumeSentRecords()
     if (document.body) ensurePanel()

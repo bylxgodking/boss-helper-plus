@@ -1,0 +1,612 @@
+import type { LogEvent } from 'devlog-ui'
+
+import { logger } from '@/utils/logger'
+
+/**
+ * 多 Agent 实时看板：把每个 HR 会话当成一个 Agent，展示其在回复流水线中的实时位置与动作，
+ * 带卡片滑动、脉冲心跳、事件流动画。独立于日志面板，避免耦合。
+ */
+
+export type AgentStage =
+  | 'queued'
+  | 'getFriend'
+  | 'fullHistory'
+  | 'ensureJobInfo'
+  | 'ai'
+  | 'send'
+  | 'done'
+
+export type AgentStatus = 'running' | 'queued' | 'need_human' | 'error' | 'done'
+
+export interface AgentState {
+  uid: number
+  name: string
+  stage: AgentStage
+  status: AgentStatus
+  /** 正在做什么（简短中文） */
+  action: string
+  stageAt: number
+  startedAt: number
+  finishedAt?: number
+  detail?: string
+}
+
+export interface BoardEvent {
+  id: number
+  time: string
+  level: 'info' | 'warn' | 'error' | 'debug'
+  text: string
+  detail?: string
+}
+
+export interface BoardSystem {
+  mqtt: string
+  mqttOk: boolean
+  running: boolean
+  queue: number
+  pending: number
+  remaining: number
+  replied: number
+  needHuman: number
+}
+
+const STAGES: Array<{ key: AgentStage; label: string }> = [
+  { key: 'queued', label: '排队' },
+  { key: 'getFriend', label: '联系人' },
+  { key: 'fullHistory', label: '聊天记录' },
+  { key: 'ensureJobInfo', label: '岗位信息' },
+  { key: 'ai', label: 'AI 决策' },
+  { key: 'send', label: '发送消息' },
+  { key: 'done', label: '完成' },
+]
+const STAGE_INDEX = new Map<AgentStage, number>(STAGES.map((s, i) => [s.key, i]))
+
+const HOST_ID = 'bh-agent-board'
+const DEBUG_KEY = '__BH_LOG_LEVEL__'
+const MAX_AGENTS = 40
+const MAX_EVENTS = 120
+const MAX_DEBUG_EVENTS = 400
+
+const agents = new Map<number, AgentState>()
+const events: BoardEvent[] = []
+let nextEventId = 1
+let debugMode = false
+let boardVisible = false
+let host: HTMLElement | null = null
+let rowsEl: HTMLElement | null = null
+let eventsEl: HTMLElement | null = null
+let systemEl: HTMLElement | null = null
+let headerStatsEl: HTMLElement | null = null
+let tickTimer: ReturnType<typeof setInterval> | undefined
+let logSubscribed = false
+
+/** 订阅底层 logger：调试模式下把全部 debug/info 日志（含 MQTT 协议帧）收进事件流 */
+function subscribeLogger() {
+  if (logSubscribed) return
+  logSubscribed = true
+  logger.subscribe((ev: LogEvent) => {
+    if (!debugMode) return
+    // 忽略本模块自身重复发出的看板诊断，以及已由 pushAutoReplyLog 单独镜像的日志
+    if (ev.message.startsWith('[Agent看板]') || ev.message.startsWith('[自动回复:')) return
+    let detail = ''
+    try {
+      if (ev.data?.length) {
+        detail = ev.data
+          .map((d) => (typeof d === 'string' ? d : JSON.stringify(d)))
+          .join(' ')
+          .slice(0, 20_000)
+      }
+    } catch {
+      detail = String(ev.data)
+    }
+    const src = ev.source?.file ? ` (${ev.source.file}:${ev.source.line})` : ''
+    agentBoardPushEvent(ev.level === 'debug' ? 'debug' : ev.level, `${ev.message}${src}`, detail)
+  })
+}
+
+const system: BoardSystem = {
+  mqtt: '未知',
+  mqttOk: false,
+  running: false,
+  queue: 0,
+  pending: 0,
+  remaining: 0,
+  replied: 0,
+  needHuman: 0,
+}
+
+function nowTime(): string {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+}
+
+export function isDebugMode(): boolean {
+  return debugMode
+}
+
+/** 开启/关闭调试模式：放开日志截断、捕获 MQTT 协议帧、显示完整事件详情 */
+export function setDebugMode(enabled: boolean) {
+  subscribeLogger()
+  debugMode = enabled
+  try {
+    localStorage.setItem(DEBUG_KEY, enabled ? 'debug' : 'warn')
+  } catch {
+    // ignore
+  }
+  logger.configure({
+    minLevel: enabled ? 'debug' : 'warn',
+    maxLogs: enabled ? 4000 : 1000,
+  })
+  logger.info(`[Agent看板] 调试模式已${enabled ? '开启：完整日志（含 MQTT 协议帧）' : '关闭'}`)
+  syncDebugButton()
+  if (enabled) renderEvents()
+}
+
+export function toggleDebugMode(): boolean {
+  setDebugMode(!debugMode)
+  return debugMode
+}
+
+function syncDebugButton() {
+  const btn = host?.shadowRoot?.getElementById('ab-debug')
+  if (!btn) return
+  btn.textContent = debugMode ? '🐞 调试中' : '🐞 调试'
+  btn.className = debugMode ? 'ab-chip active' : 'ab-chip'
+}
+
+/** 注册一个 Agent（会话）及其当前状态 */
+export function agentBoardSetAgent(info: {
+  uid: number
+  name?: string
+  stage: AgentStage
+  status: AgentStatus
+  action: string
+  startedAt?: number
+  detail?: string
+}) {
+  const now = Date.now()
+  const prev = agents.get(info.uid)
+  const agent: AgentState = {
+    uid: info.uid,
+    name: info.name || prev?.name || `uid=${info.uid}`,
+    stage: info.stage,
+    status: info.status,
+    action: info.action,
+    startedAt: prev?.startedAt ?? info.startedAt ?? now,
+    stageAt: prev && prev.stage === info.stage ? prev.stageAt : now,
+    finishedAt: info.status === 'done' || info.status === 'error' ? now : undefined,
+    detail: info.detail ?? prev?.detail,
+  }
+  agents.set(info.uid, agent)
+  // 淘汰太久的已完成/失败 Agent，保留运行中与排队中的
+  if (agents.size > MAX_AGENTS) {
+    const removable = [...agents.values()]
+      .filter((a) => a.status === 'done' || a.status === 'error')
+      .sort((a, b) => (a.finishedAt ?? a.stageAt) - (b.finishedAt ?? b.stageAt))
+    for (let i = 0; i < removable.length && agents.size > MAX_AGENTS; i++) {
+      agents.delete(removable[i]!.uid)
+    }
+  }
+  renderRows()
+}
+
+export function agentBoardTouch(uid: number) {
+  const a = agents.get(uid)
+  if (a) a.stageAt = Date.now()
+  renderTimers()
+}
+
+export function agentBoardSetSystem(patch: Partial<BoardSystem>) {
+  Object.assign(system, patch)
+  renderSystem()
+}
+
+export function agentBoardPushEvent(
+  level: BoardEvent['level'],
+  text: string,
+  detail?: string,
+) {
+  if (level === 'debug' && !debugMode) return
+  const ev: BoardEvent = {
+    id: nextEventId++,
+    time: nowTime(),
+    level,
+    text,
+    detail: debugMode ? detail : undefined,
+  }
+  events.push(ev)
+  const cap = debugMode ? MAX_DEBUG_EVENTS : MAX_EVENTS
+  if (events.length > cap) events.splice(0, events.length - cap)
+  if (boardVisible) renderEvents()
+}
+
+/** 看门狗重置等严重异常：输出一份完整诊断快照 */
+export function agentBoardDumpDiagnostics(title: string, snapshot: Record<string, unknown>) {
+  const text = JSON.stringify(snapshot, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v), 2)
+  agentBoardPushEvent('error', title, text)
+  logger.error(`[Agent看板] ${title}`, snapshot)
+}
+
+const STYLE = `
+  :host { all: initial; }
+  .ab-root {
+    font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    color: #e6edf7;
+    width: 940px; max-width: calc(100vw - 24px);
+    background: #0b1120; border: 1px solid #1e293b; border-radius: 12px;
+    box-shadow: 0 18px 48px rgba(0,0,0,.5), 0 0 0 1px rgba(56,189,248,.08);
+    overflow: hidden;
+  }
+  .ab-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; background: linear-gradient(100deg, #111c33, #0f172a 60%);
+    border-bottom: 1px solid #1e293b;
+  }
+  .ab-title { display: flex; align-items: baseline; gap: 10px; }
+  .ab-title strong { font-size: 14px; letter-spacing: .2px; color: #f1f5f9; }
+  .ab-title .ab-sub { font-size: 11px; color: #64748b; }
+  .ab-head-right { display: flex; align-items: center; gap: 6px; }
+  .ab-chip {
+    border: 1px solid #334155; border-radius: 8px; padding: 4px 9px; cursor: pointer;
+    background: #16233b; color: #cbd5e1; font-size: 11px;
+  }
+  .ab-chip:hover { border-color: #38bdf8; color: #fff; }
+  .ab-chip.active { background: #334155; border-color: #a78bfa; color: #e9d5ff; }
+  .ab-live {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #7dd3fc;
+    padding: 3px 8px; border-radius: 20px; background: rgba(56,189,248,.1);
+  }
+  .ab-live .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #38bdf8;
+    box-shadow: 0 0 0 0 rgba(56,189,248,.6); animation: ab-beacon 1.8s infinite;
+  }
+  .ab-live.off { color: #94a3b8; background: rgba(148,163,184,.1); }
+  .ab-live.off .dot { background: #64748b; animation: none; }
+  .ab-system {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px;
+    background: #0f172a; border-bottom: 1px solid #1e293b;
+  }
+  .ab-stat {
+    display: flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 7px;
+    background: #131f36; border: 1px solid #1e2d4a; font-size: 11px; color: #94a3b8;
+  }
+  .ab-stat b { color: #e2e8f0; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .ab-stat.ok .ab-dot { background: #34d399; }
+  .ab-stat.bad .ab-dot { background: #fb7185; }
+  .ab-dot { width: 6px; height: 6px; border-radius: 50%; background: #64748b; }
+  .ab-phases {
+    display: grid; grid-template-columns: 190px repeat(7, 1fr);
+    gap: 6px; padding: 8px 14px 6px; background: #0d1527;
+    border-bottom: 1px solid #1e293b; font-size: 10px; color: #64748b;
+  }
+  .ab-phase { text-align: center; position: relative; padding-bottom: 4px; }
+  .ab-phase::after {
+    content: ''; position: absolute; left: 50%; bottom: 0; width: 4px; height: 4px;
+    border-radius: 50%; background: #334155; transform: translateX(-50%);
+  }
+  .ab-phase.on { color: #7dd3fc; }
+  .ab-phase.on::after { background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
+  .ab-rows { max-height: 300px; overflow-y: auto; padding: 6px 14px; }
+  .ab-empty { color: #475569; text-align: center; padding: 26px 0; font-size: 12px; }
+  .ab-row {
+    display: grid; grid-template-columns: 190px 1fr; align-items: center;
+    gap: 6px; padding: 5px 0; border-bottom: 1px solid rgba(30,41,59,.6);
+    animation: ab-slide-in .28s ease-out;
+  }
+  .ab-row:last-child { border-bottom: 0; }
+  .ab-who { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .ab-name {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: #e2e8f0; font-size: 11px; font-weight: 600;
+  }
+  .ab-meta { display: flex; align-items: center; gap: 6px; font-size: 10px; color: #64748b; }
+  .ab-state {
+    display: inline-block; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 600;
+  }
+  .ab-state.running { background: #0c4a6e; color: #7dd3fc; }
+  .ab-state.queued { background: #1e293b; color: #94a3b8; }
+  .ab-state.need_human { background: #78350f; color: #fcd34d; }
+  .ab-state.error { background: #7f1d1d; color: #fecaca; }
+  .ab-state.done { background: #14532d; color: #86efac; }
+  .ab-timer { font-variant-numeric: tabular-nums; color: #94a3b8; }
+  .ab-track {
+    position: relative; height: 34px; border-radius: 8px;
+    background: repeating-linear-gradient(90deg, #111c32 0, #111c32 calc(14.2857% - 1px), #1e2d4a calc(14.2857% - 1px), #1e2d4a 14.2857%);
+    overflow: hidden;
+  }
+  .ab-token {
+    position: absolute; top: 3px; left: 3px; height: 28px;
+    width: calc(14.2857% - 6px);
+    border-radius: 6px; padding: 0 6px;
+    display: flex; align-items: center; gap: 5px;
+    background: #1e3a5f; border: 1px solid #38bdf8;
+    color: #e0f2fe; font-size: 10px; white-space: nowrap; overflow: hidden;
+    transform: translateX(calc(var(--col, 0) * (100% + 6px)));
+    transition: transform .6s cubic-bezier(.22,1,.36,1), background .3s, border-color .3s;
+    box-shadow: 0 0 14px rgba(56,189,248,.25);
+  }
+  .ab-token::before {
+    content: ''; flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%;
+    background: #38bdf8; box-shadow: 0 0 8px #38bdf8;
+  }
+  .ab-token.running::before { animation: ab-beacon 1.4s infinite; }
+  .ab-token.need_human { background: #451a03; border-color: #f59e0b; color: #fde68a; box-shadow: 0 0 12px rgba(245,158,11,.25); }
+  .ab-token.need_human::before { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+  .ab-token.error { background: #450a0a; border-color: #f87171; color: #fecaca; box-shadow: 0 0 12px rgba(248,113,113,.25); }
+  .ab-token.error::before { background: #f87171; box-shadow: none; }
+  .ab-token.done { background: #052e16; border-color: #22c55e; color: #bbf7d0; box-shadow: none; }
+  .ab-token.done::before { background: #22c55e; box-shadow: none; }
+  .ab-token.queued { background: #1e293b; border-color: #475569; color: #cbd5e1; box-shadow: none; }
+  .ab-token.queued::before { background: #64748b; box-shadow: none; }
+  .ab-token .ab-act { overflow: hidden; text-overflow: ellipsis; }
+  .ab-token.running::after {
+    content: ''; position: absolute; inset: 0; width: 40%;
+    background: linear-gradient(90deg, transparent, rgba(125,211,252,.18), transparent);
+    animation: ab-sweep 1.8s infinite;
+  }
+  .ab-feed-wrap { border-top: 1px solid #1e293b; }
+  .ab-feed-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 14px; background: #0d1527; color: #64748b; font-size: 11px;
+  }
+  .ab-events { max-height: 150px; overflow-y: auto; padding: 4px 14px 8px; }
+  .ab-event {
+    display: flex; gap: 8px; padding: 3px 0; font-size: 11px;
+    border-bottom: 1px solid rgba(30,41,59,.4); animation: ab-slide-in .22s ease-out;
+  }
+  .ab-event:last-child { border-bottom: 0; }
+  .ab-event .t { color: #475569; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+  .ab-event.info .m { color: #cbd5e1; }
+  .ab-event.debug .m { color: #64748b; font-family: ui-monospace, monospace; font-size: 10px; }
+  .ab-event.warn .m { color: #fcd34d; }
+  .ab-event.error .m { color: #fca5a5; }
+  .ab-event .body { min-width: 0; word-break: break-all; }
+  .ab-detail {
+    margin-top: 2px; color: #94a3b8; background: #0f172a; border-radius: 4px;
+    padding: 4px 6px; font-family: ui-monospace, monospace; font-size: 10px;
+    white-space: pre-wrap; max-height: 220px; overflow: auto;
+  }
+  @keyframes ab-beacon {
+    0% { box-shadow: 0 0 0 0 rgba(56,189,248,.6); }
+    70% { box-shadow: 0 0 0 6px rgba(56,189,248,0); }
+    100% { box-shadow: 0 0 0 0 rgba(56,189,248,0); }
+  }
+  @keyframes ab-sweep {
+    0% { transform: translateX(-120%); }
+    100% { transform: translateX(320%); }
+  }
+  @keyframes ab-slide-in {
+    from { opacity: 0; transform: translateY(-6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ab-token, .ab-row, .ab-event { transition: none !important; animation: none !important; }
+    .ab-token::after, .ab-token.running::before, .ab-live .dot { animation: none !important; }
+  }
+`
+
+function sortedAgents(): AgentState[] {
+  const rank: Record<AgentStatus, number> = {
+    running: 0,
+    need_human: 1,
+    error: 2,
+    queued: 3,
+    done: 4,
+  }
+  return [...agents.values()].sort((a, b) => {
+    if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status]
+    return b.stageAt - a.stageAt
+  })
+}
+
+const STATUS_LABEL: Record<AgentStatus, string> = {
+  running: '运行中',
+  queued: '排队',
+  need_human: '待人工',
+  error: '异常',
+  done: '完成',
+}
+
+function elapsedText(a: AgentState): string {
+  const end = a.finishedAt ?? Date.now()
+  return `${Math.max(0, Math.floor((end - a.startedAt) / 1000))}s`
+}
+
+function renderRows() {
+  if (!rowsEl) return
+  const list = sortedAgents()
+  if (!list.length) {
+    rowsEl.innerHTML = '<div class="ab-empty">暂无 Agent 活动 · 开始批量回复后将实时显示每个会话的进度</div>'
+  } else {
+    rowsEl.innerHTML = list
+      .map((a) => {
+        const col = STAGE_INDEX.get(a.stage) ?? 0
+        return `<div class="ab-row" data-uid="${a.uid}">
+          <div class="ab-who">
+            <div class="ab-name" title="${esc(a.name)}">${esc(a.name)}</div>
+            <div class="ab-meta">
+              <span class="ab-state ${a.status}">${STATUS_LABEL[a.status]}</span>
+              <span class="ab-timer">${elapsedText(a)}</span>
+            </div>
+          </div>
+          <div class="ab-track">
+            <div class="ab-token ${a.status}" style="--col:${col}" title="${esc(a.action)}">
+              <span class="ab-act">${esc(a.action)}</span>
+            </div>
+          </div>
+        </div>`
+      })
+      .join('')
+  }
+  renderHeaderStats()
+}
+
+function renderTimers() {
+  if (!rowsEl) return
+  rowsEl.querySelectorAll<HTMLElement>('.ab-row[data-uid]').forEach((row) => {
+    const a = agents.get(Number(row.dataset.uid))
+    if (!a) return
+    const t = row.querySelector('.ab-timer')
+    if (t) t.textContent = elapsedText(a)
+  })
+  renderHeaderStats()
+}
+
+function renderHeaderStats() {
+  if (!headerStatsEl) return
+  const running = [...agents.values()].filter((a) => a.status === 'running').length
+  headerStatsEl.textContent = `${running} 个运行中 · ${agents.size} 个会话`
+}
+
+function renderSystem() {
+  if (!systemEl) return
+  systemEl.innerHTML = `
+    <span class="ab-stat ${system.mqttOk ? 'ok' : 'bad'}"><i class="ab-dot"></i>MQTT <b>${esc(system.mqtt)}</b></span>
+    <span class="ab-stat ${system.running ? 'ok' : ''}"><i class="ab-dot"></i>引擎 <b>${system.running ? '运行中' : '已停止'}</b></span>
+    <span class="ab-stat"><i class="ab-dot"></i>处理栈 <b>${system.queue}</b></span>
+    <span class="ab-stat"><i class="ab-dot"></i>积压 <b>${system.pending}</b></span>
+    <span class="ab-stat"><i class="ab-dot"></i>剩余未回 <b>${system.remaining}</b></span>
+    <span class="ab-stat"><i class="ab-dot"></i>今日已回 <b>${system.replied}</b></span>
+    <span class="ab-stat ${system.needHuman > 0 ? 'bad' : ''}"><i class="ab-dot"></i>待人工 <b>${system.needHuman}</b></span>
+  `
+  const live = host?.shadowRoot?.getElementById('ab-live')
+  if (live) {
+    live.className = system.running ? 'ab-live' : 'ab-live off'
+    const txt = live.querySelector('.txt')
+    if (txt) txt.textContent = system.running ? '实时' : '待机'
+  }
+}
+
+function renderEvents() {
+  if (!eventsEl) return
+  const list = events.slice(-(debugMode ? 80 : 40))
+  if (!list.length) {
+    eventsEl.innerHTML = '<div class="ab-empty" style="padding:10px 0">暂无事件</div>'
+    return
+  }
+  eventsEl.innerHTML = list
+    .map(
+      (e) => `<div class="ab-event ${e.level}">
+        <span class="t">${esc(e.time)}</span>
+        <div class="body">
+          <div class="m">${esc(e.text)}</div>
+          ${e.detail ? `<div class="ab-detail">${esc(e.detail)}</div>` : ''}
+        </div>
+      </div>`,
+    )
+    .join('')
+  eventsEl.scrollTop = eventsEl.scrollHeight
+}
+
+function ensureHost() {
+  if (host?.isConnected) return
+  const old = document.getElementById(HOST_ID)
+  if (old) old.remove()
+  const el = document.createElement('div')
+  el.id = HOST_ID
+  el.style.cssText =
+    'position:fixed;right:12px;bottom:58px;z-index:2147482999;pointer-events:auto;'
+  const shadow = el.attachShadow({ mode: 'open' })
+  const style = document.createElement('style')
+  style.textContent = STYLE
+  const root = document.createElement('div')
+  root.className = 'ab-root'
+  root.innerHTML = `
+    <div class="ab-head">
+      <div class="ab-title">
+        <strong>Agent 实时看板</strong>
+        <span class="ab-sub" id="ab-header-stats"></span>
+      </div>
+      <div class="ab-head-right">
+        <span class="ab-live off" id="ab-live"><i class="dot"></i><span class="txt">待机</span></span>
+        <button type="button" class="ab-chip" id="ab-export">导出日志</button>
+        <button type="button" class="ab-chip" id="ab-debug">🐞 调试</button>
+        <button type="button" class="ab-chip" id="ab-close">收起</button>
+      </div>
+    </div>
+    <div class="ab-system" id="ab-system"></div>
+    <div class="ab-phases">
+      <span>会话 / 状态</span>
+      ${STAGES.map((s) => `<span class="ab-phase" data-stage="${s.key}">${s.label}</span>`).join('')}
+    </div>
+    <div class="ab-rows" id="ab-rows"></div>
+    <div class="ab-feed-wrap">
+      <div class="ab-feed-head"><span>实时事件流</span><span id="ab-event-count"></span></div>
+      <div class="ab-events" id="ab-events"></div>
+    </div>
+  `
+  shadow.append(style, root)
+  rowsEl = shadow.getElementById('ab-rows')
+  eventsEl = shadow.getElementById('ab-events')
+  systemEl = shadow.getElementById('ab-system')
+  headerStatsEl = shadow.getElementById('ab-header-stats')
+  shadow.getElementById('ab-close')?.addEventListener('click', () => agentBoardToggle(false))
+  shadow.getElementById('ab-debug')?.addEventListener('click', () => toggleDebugMode())
+  shadow.getElementById('ab-export')?.addEventListener('click', () => {
+    const text = agentBoardExportLogs()
+    const blob = new Blob([text], { type: 'application/json' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `agent-board-log-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+  })
+  ;(document.body || document.documentElement).appendChild(el)
+  host = el
+  syncDebugButton()
+  renderRows()
+  renderSystem()
+  renderEvents()
+  if (!tickTimer) tickTimer = setInterval(renderTimers, 1000)
+}
+
+export function agentBoardToggle(force?: boolean) {
+  const next = force ?? !boardVisible
+  boardVisible = next
+  if (next) {
+    ensureHost()
+    if (host) host.style.display = 'block'
+    renderRows()
+    renderSystem()
+    renderEvents()
+  } else if (host) {
+    host.style.display = 'none'
+  }
+}
+
+export function agentBoardMount() {
+  subscribeLogger()
+  if (!document.body) {
+    document.addEventListener('DOMContentLoaded', () => ensureHost(), { once: true })
+  } else {
+    ensureHost()
+    if (host) host.style.display = 'none'
+  }
+  try {
+    const saved = localStorage.getItem(DEBUG_KEY)
+    if (saved === 'debug') setDebugMode(true)
+  } catch {
+    // ignore
+  }
+}
+
+/** 导出完整日志（调试用），返回 JSON 文本 */
+export function agentBoardExportLogs(extra?: Record<string, unknown>): string {
+  return JSON.stringify(
+    {
+      exportedAt: new Date().toISOString(),
+      debugMode,
+      system,
+      agents: sortedAgents(),
+      events,
+      ...extra,
+    },
+    null,
+    2,
+  )
+}

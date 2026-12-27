@@ -5,6 +5,7 @@ import { delay } from '@/utils'
 import { parseGptJson } from '@/utils/ai'
 
 import {
+  autoReplyStats,
   clearNeedHumanAttention,
   mountAutoReplyLogPanel,
   pushAutoReplyLog,
@@ -15,6 +16,13 @@ import {
   setAutoReplyStats,
   setContactResolver,
 } from './autoReplyLog'
+import {
+  agentBoardDumpDiagnostics,
+  agentBoardSetAgent,
+  agentBoardSetSystem,
+  agentBoardTouch,
+} from './agentBoard'
+import type { AgentStage, AgentStatus } from './agentBoard'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
 import {
@@ -373,11 +381,54 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const dupSkipLogged = new Set<string>()
   let activeTask: TurnTask | null = null
 
+  /** 阶段名 → Agent 看板展示的简短动作 */
+  const STAGE_ACTION: Record<string, string> = {
+    queued: '排队等待',
+    getFriend: '获取联系人',
+    fullHistory: '读取聊天记录',
+    ensureJobInfo: '获取岗位信息',
+    ai: 'AI 决策中',
+    send: '发送消息',
+  }
+
+  /** 把当前系统状态同步到 Agent 看板 */
+  function boardSyncSystem(extra?: Partial<Parameters<typeof agentBoardSetSystem>[0]>) {
+    agentBoardSetSystem({
+      running: running.value,
+      queue: turnStack.length,
+      pending: pending.value.length,
+      remaining: autoReplyStats.value.remaining,
+      replied: repliedToday,
+      ...extra,
+    })
+  }
+
+  /** 更新某个会话 Agent 在看板上的阶段/状态/动作 */
+  function boardAgent(
+    uid: number,
+    stage: AgentStage,
+    status: AgentStatus,
+    action: string,
+    detail?: string,
+  ) {
+    agentBoardSetAgent({
+      uid,
+      name: describeContact(uid) || `uid=${uid}`,
+      stage,
+      status,
+      action,
+      startedAt: activeTask?.uid === uid ? activeTask.startedAt : undefined,
+      detail,
+    })
+    boardSyncSystem()
+  }
+
   function setTaskStage(stage: string) {
     if (activeTask) {
       activeTask.stage = stage
       activeTask.stageAt = Date.now()
       refreshAutoReplyToolbar()
+      boardAgent(activeTask.uid, stage as AgentStage, 'running', STAGE_ACTION[stage] || stage)
     }
   }
 
@@ -476,6 +527,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   function syncStatsFromDom(apiUnread = 0) {
     const remaining = Math.max(apiUnread, collectPageUnreadTotal(), collectLocalQueuedCount())
     setAutoReplyStats({ remaining, replied: repliedToday, updatedAt: Date.now() })
+    boardSyncSystem({ remaining })
   }
 
   /** 刷新顶部统计：剩余未回（未读消息数）与今日已回 */
@@ -682,11 +734,13 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     const reason = typeof rawReason === 'string' ? rawReason : ''
     if (event === 'connect') {
       consecutiveSendFailures = 0
+      boardSyncSystem({ mqtt: '已连接', mqttOk: true })
       // 稳定连接时补记一条；反复闪断期间不刷屏
       if (lastMqttDisconnectLogAt && now - lastMqttDisconnectLogAt > 60_000) {
         pushAutoReplyLog('info', 'batch', 'MQTT 已连接')
       }
     } else if (event === 'close' || event === 'offline') {
+      boardSyncSystem({ mqtt: '断开重连中', mqttOk: false })
       if (mqttDisconnectWindowStart && now - mqttDisconnectWindowStart > 60_000) {
         mqttDisconnectCount = 0
         mqttDisconnectWindowStart = now
@@ -716,6 +770,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         stop()
       }
     } else if (event === 'error' || event === 'reconnect-failed') {
+      boardSyncSystem({ mqtt: '错误/重连失败', mqttOk: false })
       if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
         lastMqttDisconnectLogAt = now
         pushAutoReplyLog('error', 'batch', event === 'error' ? 'MQTT 错误' : 'MQTT 重连失败', {
@@ -804,17 +859,49 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
   }
 
-  async function sendText(uid: number, encryptUid: string, text: string) {
-    await geek.connect()
-    const stanza = {
-      uid,
-      friendSource: 0,
-      encryptUid,
-      encryptGid: '',
-      clientMid: Date.now(),
+  const SEND_TEXT_TIMEOUT_MS = 22_000 // 连接(≤25s) + 回执(≤15s) 可能叠加，给单次发送设硬上限
+
+  /** 超时即 reject 的 Promise 竞速，避免单次发送把整个队列拖死 */
+  async function withDeadline<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label}超时（${ms}ms）`)), ms)
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
     }
-    const m = geek.msgBuilder.createTextMessage(stanza, { text })
-    await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
+  }
+
+  async function sendText(uid: number, encryptUid: string, text: string) {
+    await withDeadline(
+      (async () => {
+        const connectStart = Date.now()
+        await geek.connect()
+        const connectMs = Date.now() - connectStart
+        const stanza = {
+          uid,
+          friendSource: 0,
+          encryptUid,
+          encryptGid: '',
+          clientMid: Date.now(),
+        }
+        const m = geek.msgBuilder.createTextMessage(stanza, { text })
+        const sendStart = Date.now()
+        await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
+        pushAutoReplyLog('info', 'reply', `MQTT 发送回执已确认（连接 ${connectMs}ms / 回执 ${Date.now() - sendStart}ms）`, {
+          uid,
+          connectMs,
+          ackMs: Date.now() - sendStart,
+          clientMid: stanza.clientMid,
+        })
+      })(),
+      SEND_TEXT_TIMEOUT_MS,
+      '单条消息发送',
+    )
   }
 
   /** 拉取会话完整历史（按 mid 升序），用于把全部对话交给 AI 做意图识别 */
@@ -1219,6 +1306,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         action: aiAction,
         raw: aiRaw,
       })
+      boardAgent(uid, 'done', 'need_human', '需人工介入', why)
       // 仅跳过本轮，不暂停/停止队列；标记已处理避免重复提醒，后续新消息仍会正常进入队列
       return true
     }
@@ -1308,11 +1396,21 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     )
     setTaskStage('send')
     let sent = 0
-    for (const reply of replies) {
+    for (let idx = 0; idx < replies.length; idx++) {
+      const reply = replies[idx]!
       if (!running.value) {
         pushAutoReplyLog('info', 'batch', '停止回复，中止本轮剩余消息', { uid, sent })
         break
       }
+      // 每发一条都刷新阶段心跳，避免多条回复/重连累计耗时被看门狗误判为卡死
+      setTaskStage('send')
+      agentBoardTouch(uid)
+      pushAutoReplyLog('info', 'reply', `正在发送第 ${idx + 1}/${replies.length} 条回复：${reply}`, {
+        uid,
+        index: idx + 1,
+        total: replies.length,
+        mids,
+      })
       try {
         await sendText(uid, friend?.encryptBossId || '', reply)
         sent++
@@ -1375,6 +1473,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           const task = turnStack.pop()!
           activeTask = task
           refreshAutoReplyToolbar()
+          boardAgent(task.uid, 'queued', 'running', '开始处理')
+          boardSyncSystem()
           try {
             if (!running.value) {
               task.msgs.forEach((m) => {
@@ -1396,14 +1496,24 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
             }
             if (handled) {
               await markProcessed(task.msgs.map((m) => m.mid))
+              boardAgent(task.uid, 'done', 'done', '已处理')
             } else {
               // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
               task.msgs.forEach((m) => seenMids.delete(m.mid))
+              boardAgent(task.uid, 'done', 'error', '本轮未完成，待重试')
             }
+          } catch (e) {
+            pushAutoReplyLog('error', 'error', '对话任务收尾异常', {
+              uid: task.uid,
+              error: String(e),
+              stage: task.stage,
+            })
+            boardAgent(task.uid, 'done', 'error', '处理异常')
           } finally {
             if (activeTask === task) {
               activeTask = null
               refreshAutoReplyToolbar()
+              boardSyncSystem()
             }
           }
         }
@@ -1429,6 +1539,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       stageAt: Date.now(),
     }
     pushTask(task)
+    if (!activeTask || activeTask.uid !== uid) {
+      boardAgent(uid, 'queued', 'queued', '排队等待')
+    }
+    boardSyncSystem()
     kickProcessor()
   }
 
@@ -1840,18 +1954,32 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pending.value.push(...task.msgs)
       }
       void savePending()
+      boardAgent(stuck.uid, 'done', 'error', `卡住：${STAGE_ACTION[stuck.stage] || stuck.stage}`)
+      const diag = {
+        uid: stuck.uid,
+        mids: stuck.msgs.map((m) => m.mid),
+        stage: stuck.stage,
+        stageLabel: STAGE_ACTION[stuck.stage] || stuck.stage,
+        stageElapsedMs: now - stuck.stageAt,
+        elapsedMs: now - stuck.startedAt,
+        stackSize: turnStack.length,
+        pending: pending.value.length,
+        running: running.value,
+        consecutiveSendFailures,
+        mqttDisconnectCount,
+        mqttDisconnectReason: (geek as any)?.disconnectReason,
+        contact: describeContact(stuck.uid),
+        hint: '点右下角「🐞 调试」查看完整日志与 MQTT 协议帧',
+      }
       pushAutoReplyLog(
         'error',
         'error',
-        `处理「${describeContact(stuck.uid)}」卡住超过60秒（阶段：${stuck.stage}），已重置队列`,
-        {
-          uid: stuck.uid,
-          mids: stuck.msgs.map((m) => m.mid),
-          stage: stuck.stage,
-          elapsedMs: now - stuck.startedAt,
-        },
+        `处理「${describeContact(stuck.uid)}」卡住超过60秒（阶段：${STAGE_ACTION[stuck.stage] || stuck.stage}），已重置队列`,
+        diag,
       )
+      agentBoardDumpDiagnostics('看门狗重置：完整诊断快照', diag)
       refreshAutoReplyToolbar()
+      syncStatsFromDom()
     }
   }, 5000)
 
