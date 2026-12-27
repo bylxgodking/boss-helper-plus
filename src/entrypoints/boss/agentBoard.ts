@@ -2,6 +2,41 @@ import type { LogEvent } from 'devlog-ui'
 
 import { logger } from '@/utils/logger'
 
+import './officeScene'
+
+type OfficeStatus = 'thinking' | 'executing' | 'replying' | 'waiting' | 'done' | 'error'
+interface OfficeAgent {
+  key: string
+  seed: number
+  status: OfficeStatus
+  idle?: boolean
+  brand: { color: string; name: string }
+  title: string
+}
+interface OfficeAnchor {
+  key: string
+  x: number
+  y: number
+  r: number
+}
+interface OfficeScene {
+  dim: string
+  setAgents(list: OfficeAgent[]): void
+  start(): void
+  stop(): void
+  resize(): void
+  selected?: string
+}
+type OfficeSceneCtor = new (
+  canvas: HTMLCanvasElement,
+  opts: { dim: string; onFrame: (a: OfficeAnchor[]) => void },
+) => OfficeScene
+
+function getOfficeSceneClass(): OfficeSceneCtor | null {
+  const api = (globalThis as any).AgentOfficeScene as { Scene?: OfficeSceneCtor } | undefined
+  return api?.Scene ?? null
+}
+
 /**
  * 多 Agent 实时看板：本项目有两条相互独立的自动化流水线，分开呈现——
  *  1) 打招呼 Agent（投递工作流 bossWorkflow / useDeliveryWorkflow）：筛选岗位 → 生成招呼语 → 投递
@@ -89,6 +124,7 @@ export function greetingAgentSet(patch: Partial<GreetingAgentState>) {
     greeting.startedAt = Date.now()
   }
   if (boardVisible && activeTab === 'greeting') renderGreeting()
+  syncOfficeAgents()
   renderTabs()
   if (patch.action) {
     agentBoardPushEvent(
@@ -167,7 +203,7 @@ const events: BoardEvent[] = []
 let nextEventId = 1
 let debugMode = false
 let boardVisible = false
-let activeTab: 'greeting' | 'reply' = 'greeting'
+let activeTab: 'office' | 'greeting' | 'reply' = 'office'
 let host: HTMLElement | null = null
 let greetingBodyEl: HTMLElement | null = null
 let replyBodyEl: HTMLElement | null = null
@@ -289,6 +325,7 @@ export function agentBoardSetAgent(info: {
     }
   }
   if (boardVisible && activeTab === 'reply') renderRows()
+  syncOfficeAgents()
   renderTabs()
 }
 
@@ -296,11 +333,133 @@ export function agentBoardTouch(uid: number) {
   const a = agents.get(uid)
   if (a) a.stageAt = Date.now()
   if (boardVisible && activeTab === 'reply') renderTimers()
+  syncOfficeAgents()
 }
 
 export function agentBoardSetSystem(patch: Partial<BoardSystem>) {
   Object.assign(system, patch)
   if (boardVisible) renderSystem()
+  syncOfficeAgents()
+}
+
+// ─────────────────── 像素办公室（两个 AI 小人） ───────────────────
+
+let officeScene: OfficeScene | null = null
+let officeCanvas: HTMLCanvasElement | null = null
+let officeTagsEl: HTMLElement | null = null
+const officeTags = new Map<string, HTMLElement>()
+const OFFICE_TAG: Record<OfficeStatus, string> = {
+  thinking: '思考中',
+  executing: '执行中',
+  replying: '回复中',
+  waiting: '等你处理',
+  done: '已完成',
+  error: '异常',
+}
+
+/** 把两条 Agent 流水线的实时状态映射成办公室里的两个小人 */
+function buildOfficeAgents(): OfficeAgent[] {
+  const gStatus: OfficeStatus =
+    greeting.status === 'error'
+      ? 'error'
+      : greeting.status === 'running'
+        ? greeting.stage === 'deliver' || greeting.stage === 'send'
+          ? 'replying'
+          : greeting.stage === 'greeting' || greeting.stage === 'aifilter'
+            ? 'thinking'
+            : 'executing'
+        : 'done'
+  const runningReply = [...agents.values()].filter((a) => a.status === 'running')
+  const rStatus: OfficeStatus =
+    system.needHuman > 0 && !runningReply.length
+      ? 'waiting'
+      : runningReply.some((a) => a.stage === 'send')
+        ? 'replying'
+        : runningReply.some((a) => a.stage === 'ai')
+          ? 'thinking'
+          : runningReply.length
+            ? 'executing'
+            : system.running
+              ? 'thinking'
+              : 'done'
+  const replyAction = runningReply[0]?.action || (system.running ? '等待新消息' : '待机')
+  const gAction = greeting.status === 'running' ? greeting.action || '处理岗位中' : '等待执行'
+  return [
+    {
+      key: 'greeting',
+      seed: 11,
+      status: gStatus,
+      idle: gStatus === 'done',
+      brand: { color: '#f59e0b', name: '打招呼 Agent' },
+      title: `打招呼 · ${gAction}`,
+    },
+    {
+      key: 'reply',
+      seed: 42,
+      status: rStatus,
+      idle: rStatus === 'done',
+      brand: { color: '#38bdf8', name: 'AI 自动回复 Agent' },
+      title: `自动回复 · ${replyAction}`,
+    },
+  ]
+}
+
+function syncOfficeAgents() {
+  if (!officeScene) return
+  const list = buildOfficeAgents()
+  officeScene.setAgents(list)
+  for (const a of list) {
+    let tag = officeTags.get(a.key)
+    if (!tag) {
+      tag = document.createElement('div')
+      tag.className = 'ab-otag'
+      officeTagsEl?.appendChild(tag)
+      officeTags.set(a.key, tag)
+    }
+    const color = OFFICE_STATUS_COLOR[a.status]
+    tag.innerHTML = `<i class="ab-odot" style="background:${color}"></i><span class="ab-otext">${esc(
+      a.title,
+    )}</span>`
+    tag.dataset.status = a.status
+  }
+}
+
+const OFFICE_STATUS_COLOR: Record<OfficeStatus, string> = {
+  thinking: '#a78bfa',
+  executing: '#38bdf8',
+  replying: '#34d399',
+  waiting: '#f59e0b',
+  done: '#64748b',
+  error: '#f87171',
+}
+
+/** 每帧把名牌弹窗跟随到小人头顶 */
+function placeOfficeTags(anchors: OfficeAnchor[]) {
+  if (!officeTagsEl) return
+  const seen = new Set<string>()
+  for (const p of anchors) {
+    const tag = officeTags.get(p.key)
+    if (!tag) continue
+    seen.add(p.key)
+    const tf = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px) translate(-50%, -100%)`
+    if (tag.style.transform !== tf) tag.style.transform = tf
+  }
+  for (const [k, tag] of officeTags) {
+    tag.hidden = !seen.has(k) || activeTab !== 'office'
+  }
+}
+
+function ensureOfficeScene() {
+  if (officeScene || !officeCanvas) return
+  const Scene = getOfficeSceneClass()
+  if (!Scene) return
+  officeScene = new Scene(officeCanvas, {
+    dim: '2d',
+    onFrame: (anchors) => {
+      if (boardVisible && activeTab === 'office' && !document.hidden) placeOfficeTags(anchors)
+    },
+  })
+  syncOfficeAgents()
 }
 
 export function agentBoardPushEvent(
@@ -395,6 +554,31 @@ const STYLE = `
   .ab-stat.ok .ab-dot { background: #34d399; }
   .ab-stat.bad .ab-dot { background: #fb7185; }
   .ab-dot { width: 6px; height: 6px; border-radius: 50%; background: #64748b; }
+  /* 像素办公室视图 */
+  .ab-office {
+    position: relative; height: 380px; margin: 10px 14px; border-radius: 8px;
+    border: 6px solid #475569; background: #1b1f2a; overflow: hidden;
+    box-shadow: inset 0 0 0 2px #94a3b8, 0 6px 20px rgba(0,0,0,.35);
+  }
+  .ab-office canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+  .ab-otags { position: absolute; inset: 0; pointer-events: none; }
+  .ab-otag {
+    position: absolute; left: 0; top: 0; display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px 2px 6px; border-radius: 999px; white-space: nowrap;
+    background: rgba(240,243,248,.95); color: #1f2937; font-size: 11px; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0,0,0,.35); max-width: 240px;
+    will-change: transform;
+  }
+  .ab-otag[hidden] { display: none; }
+  .ab-otag .ab-otext { overflow: hidden; text-overflow: ellipsis; }
+  .ab-odot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; }
+  .ab-otag[data-status="waiting"] { box-shadow: 0 0 0 2px #f59e0b, 0 2px 8px rgba(0,0,0,.35); }
+  .ab-otag[data-status="error"] { box-shadow: 0 0 0 2px #f87171, 0 2px 8px rgba(0,0,0,.35); }
+  .ab-office-legend {
+    display: flex; gap: 12px; padding: 0 14px 8px; font-size: 10px; color: #64748b;
+  }
+  .ab-office-legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .ab-office-legend i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
   /* 打招呼 Agent 专属视图 */
   .ab-greeting { padding: 14px; }
   .ab-g-hero {
@@ -602,6 +786,9 @@ function renderTabs() {
   const gBadge = gRun ? '运行中' : greeting.status === 'error' ? '异常' : '待机'
   const rBadge = rRun ? `${rRun} 运行中` : `${agents.size} 会话`
   tabsEl.innerHTML = `
+    <button type="button" class="ab-tab ${activeTab === 'office' ? 'on' : ''}" data-tab="office">
+      🏢 办公室 <span class="badge ${gRun || rRun ? 'run' : ''}">2 个 AI</span>
+    </button>
     <button type="button" class="ab-tab ${activeTab === 'greeting' ? 'on' : ''}" data-tab="greeting">
       打招呼 Agent <span class="badge ${gRun ? 'run' : ''}">${gBadge}</span>
     </button>
@@ -697,6 +884,7 @@ function renderTimers() {
     const t = row.querySelector('.ab-timer')
     if (t) t.textContent = elapsedText(a)
   })
+  if (boardVisible && activeTab === 'office') syncOfficeAgents()
 }
 
 function renderSystem() {
@@ -748,16 +936,26 @@ function renderEvents() {
   eventsEl.scrollTop = eventsEl.scrollHeight
 }
 
-function setTab(tab: 'greeting' | 'reply') {
+function setTab(tab: 'office' | 'greeting' | 'reply') {
   activeTab = tab
   if (!host) return
+  const o = host.shadowRoot?.getElementById('ab-office-body')
   const g = host.shadowRoot?.getElementById('ab-greeting-body')
   const r = host.shadowRoot?.getElementById('ab-reply-body')
+  if (o) o.style.display = tab === 'office' ? 'block' : 'none'
   if (g) g.style.display = tab === 'greeting' ? 'block' : 'none'
   if (r) r.style.display = tab === 'reply' ? 'block' : 'none'
   renderTabs()
+  if (tab === 'office') {
+    ensureOfficeScene()
+    officeScene?.resize()
+    syncOfficeAgents()
+    officeScene?.start()
+  } else {
+    officeScene?.stop()
+  }
   if (tab === 'greeting') renderGreeting()
-  else renderRows()
+  if (tab === 'reply') renderRows()
 }
 
 function ensureHost() {
@@ -788,7 +986,18 @@ function ensureHost() {
     </div>
     <div class="ab-tabs" id="ab-tabs"></div>
     <div class="ab-system" id="ab-system"></div>
-    <div id="ab-greeting-body"><div id="ab-greeting"></div></div>
+    <div id="ab-office-body">
+      <div class="ab-office">
+        <canvas id="ab-office-canvas"></canvas>
+        <div class="ab-otags" id="ab-otags"></div>
+      </div>
+      <div class="ab-office-legend">
+        <span><i style="background:#f59e0b"></i>打招呼 Agent</span>
+        <span><i style="background:#38bdf8"></i>AI 自动回复 Agent</span>
+        <span>可拖拽平移 · 滚轮缩放</span>
+      </div>
+    </div>
+    <div id="ab-greeting-body" style="display:none"><div id="ab-greeting"></div></div>
     <div id="ab-reply-body" style="display:none">
       <div class="ab-phases">
         <span>会话 / 状态</span>
@@ -802,6 +1011,8 @@ function ensureHost() {
     </div>
   `
   shadow.append(style, root)
+  officeCanvas = shadow.querySelector<HTMLCanvasElement>('#ab-office-canvas')
+  officeTagsEl = shadow.getElementById('ab-otags')
   greetingBodyEl = shadow.getElementById('ab-greeting')
   replyBodyEl = shadow.getElementById('ab-reply-body')
   rowsEl = shadow.getElementById('ab-rows')
@@ -810,7 +1021,7 @@ function ensureHost() {
   tabsEl = shadow.getElementById('ab-tabs')
   tabsEl?.addEventListener('click', (ev) => {
     const btn = (ev.target as HTMLElement)?.closest('button[data-tab]') as HTMLElement | null
-    const tab = btn?.dataset.tab as 'greeting' | 'reply' | undefined
+    const tab = btn?.dataset.tab as 'office' | 'greeting' | 'reply' | undefined
     if (tab) setTab(tab)
   })
   shadow.getElementById('ab-close')?.addEventListener('click', () => agentBoardToggle(false))
@@ -832,7 +1043,6 @@ function ensureHost() {
   renderRows()
   renderSystem()
   renderEvents()
-  setTab(activeTab)
   if (!tickTimer) tickTimer = setInterval(renderTimers, 1000)
 }
 
@@ -849,6 +1059,7 @@ export function agentBoardToggle(force?: boolean) {
     setTab(activeTab)
   } else if (host) {
     host.style.display = 'none'
+    officeScene?.stop()
   }
 }
 
