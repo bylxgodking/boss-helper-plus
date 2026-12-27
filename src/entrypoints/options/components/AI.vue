@@ -46,7 +46,7 @@ async function toggle(data: 'aiGreeting' | 'aiFiltering' | 'aiReply', enabled: b
     <p class="text-sm text-muted">
       先在提供商管理中配置模型，再分别设置招呼语、岗位筛选和自动回复 HR。 提示词支持变量渲染，详见
       <ULink
-        to="https://github.com/ocyss/boss-helper/blob/main/TEMPLATE_VARIABLES.md"
+        to="https://github.com/bylxgodking/boss-helper-plus/blob/main/TEMPLATE_VARIABLES.md"
         target="_blank"
       >
         模板变量表 </ULink

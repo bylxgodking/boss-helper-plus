@@ -249,7 +249,7 @@ async function advancedGreetinSave(close: () => void) {
     <p class="text-sm text-muted" v-if="conf.configLevel.expert">
       开启「招呼语变量」后可使用变量渲染招呼语，详见
       <ULink
-        to="https://github.com/ocyss/boss-helper/blob/main/TEMPLATE_VARIABLES.md"
+        to="https://github.com/bylxgodking/boss-helper-plus/blob/main/TEMPLATE_VARIABLES.md"
         target="_blank"
       >
         模板变量表 </ULink

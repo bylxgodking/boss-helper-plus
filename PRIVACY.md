@@ -1,4 +1,4 @@
-# 隐私政策 - boss-helper-直聘AI求职助手
+# 隐私政策 - boss-helper-plus-直聘AI求职助手
 
 最后更新：2026年3月
 

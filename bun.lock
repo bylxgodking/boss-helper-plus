@@ -3,7 +3,7 @@
   "configVersion": 0,
   "workspaces": {
     "": {
-      "name": "boss-helper",
+      "name": "boss-helper-plus",
       "dependencies": {
         "@ai-sdk/anthropic": "^4.0.85",
         "@ai-sdk/openai": "^4.0.99",

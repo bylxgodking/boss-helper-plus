@@ -279,7 +279,7 @@ function openStore() {
       <ChatBox v-model:open="chatOpen" />
       <UModal
         v-model:open="protocolShow"
-        title="Boss-Helper协议"
+        title="BossHelper Plus 协议"
         :close="false"
         :dismissible="false"
       >
@@ -317,8 +317,8 @@ function openStore() {
           使用该脚本有一定风险(如黑号,封号,权重降低等)，本项目不承担任何责任
           <br />
           Github开源地址:
-          <ULink to="https://github.com/ocyss/boss-helper" target="_blank">
-            https://github.com/ocyss/boss-helper
+          <ULink to="https://github.com/bylxgodking/boss-helper-plus" target="_blank">
+            https://github.com/bylxgodking/boss-helper-plus
           </ULink>
         </template>
         <template #footer>

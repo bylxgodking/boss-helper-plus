@@ -29,8 +29,8 @@
         该脚本分为浏览器扩展和油猴脚本，两版本皆已开源
         <br />
         Github地址:
-        <ULink to="https://github.com/ocyss/boss-helper" target="_blank">
-          https://github.com/ocyss/boss-helper
+        <ULink to="https://github.com/bylxgodking/boss-helper-plus" target="_blank">
+          https://github.com/bylxgodking/boss-helper-plus
         </ULink>
         <br />
         greasyfork地址(暂停维护不推荐使用):

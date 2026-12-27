@@ -132,7 +132,7 @@ function exportConfig() {
       formData: JSON.parse(snapshot()),
       models: JSON.parse(modelSnapshot()),
     },
-    'BossHelper配置',
+    'BossHelperPlus配置',
   )
 }
 
@@ -239,7 +239,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
       <header ref="header" class="sticky top-0 z-20 border-b border-default bg-default px-4 py-3">
         <div class="mx-auto max-w-240 flex items-center justify-between gap-4">
           <div>
-            <h1 class="text-lg font-semibold">BossHelper 设置</h1>
+            <h1 class="text-lg font-semibold">BossHelper Plus 设置</h1>
           </div>
           <UBadge :color="dirty ? 'warning' : 'neutral'" variant="soft">{{
             dirty ? '有未保存修改 / 草稿' : '已同步'
