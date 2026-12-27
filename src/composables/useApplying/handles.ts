@@ -1,4 +1,5 @@
 import { RESUME_MAX_CHARS, renderTemplate } from '@/utils/ai'
+import { logger } from '@/utils/logger'
 import type { HelperContext } from '~/composables/useHelper'
 
 import { sameCompanyKey, sameHrKey } from '../../entrypoints/boss/requests'
@@ -340,8 +341,13 @@ export class TaskRegistry<C extends HelperContext<C, T, S>, T, S = {}> {
             aiFiltering: { targetRole: conf.targetRole, exclude: conf.exclude, resume },
           } as any)
           .then((r) => r.text)
-        const { message, rating, reject } = parseFiltering(content)
-        if (reject || rating < (conf.score ?? 10)) {
+        const { message, rating, reject, parseFailed } = parseFiltering(content)
+        // 解析失败时放行，避免因模型输出格式偏差导致 100% 岗位被误杀
+        if (parseFailed) {
+          logger.warn('AI筛选输出解析失败，放行该岗位', { content: content.slice(0, 300) })
+          return
+        }
+        if (reject || rating < (conf.score ?? 0)) {
           return taskResult.skip(message)
         }
       }

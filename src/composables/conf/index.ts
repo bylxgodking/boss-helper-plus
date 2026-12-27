@@ -196,6 +196,30 @@ const FROM_VERSION: [string, (from: Partial<FormData>) => Partial<FormData>][] =
       return from
     },
   ],
+  [
+    '20261227',
+    (from) => {
+      // 修正默认过滤分数过高（10 分导致中性岗位全被跳过）与旧版过严的简历 reject 规则
+      const filterText = Array.isArray(from.aiFiltering?.prompt)
+        ? from.aiFiltering.prompt
+            .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+            .join('\n')
+        : ''
+      const isOldDefaultPrompt =
+        filterText.includes('## 简历匹配') &&
+        filterText.includes('必须设 reject=true 并在 rejectReason 中写明差距') &&
+        !filterText.includes('优先用打分体现匹配度')
+      if (from.aiFiltering?.score === 10 || isOldDefaultPrompt) {
+        from.aiFiltering = {
+          ...defaultFormData.aiFiltering,
+          ...from.aiFiltering,
+          score: from.aiFiltering?.score === 10 ? 0 : (from.aiFiltering?.score ?? 0),
+          ...(isOldDefaultPrompt ? { prompt: jsonClone(defaultFormData.aiFiltering.prompt) } : {}),
+        }
+      }
+      return from
+    },
+  ],
 ]
 
 export const useConf = () => {

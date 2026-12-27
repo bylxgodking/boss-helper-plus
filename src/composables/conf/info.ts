@@ -153,10 +153,11 @@ export const defaultFormData: FormData = {
   </简历>
   - 简历为空时，忽略本节全部规则，只按目标岗位/排除条件/求职者需求判断。
   - 有简历时，先提取岗位的核心要求（方向、必备技能、经验与学历门槛），再与简历逐项比对：
-    * 岗位方向与简历明显不符（例如简历是测试/运维却投递后端开发），或岗位要求的核心必备技能简历完全不具备，或明确要求的工作年限/学历简历明显不满足时，必须设 reject=true 并在 rejectReason 中写明差距。
+    * 优先用打分体现匹配度，不要轻易直接 reject：只有岗位方向与简历核心方向明显冲突、完全无法胜任（例如简历是测试/运维却投递后端开发），或明确要求的工作年限/学历简历明显不满足时，才设 reject=true 并在 rejectReason 中写明差距。
     * 简历能证明契合岗位核心要求的，每条契合点加入 positive，加 10 分。
     * 简历明确不满足岗位要求或缺失核心必备项的，每条加入 negative，扣 10 分。
     * 简历未提到的非核心要求不要据此拒绝，也不要编造简历中不存在的能力或经历。
+    * 岗位信息不足以判断、或只有部分要求不确定时，reject 固定为 false，按 positive/negative 打分即可。
 
   ## 求职者需求
   - 加分: 双休,早九晚五,新技术,机会多,年轻人多 每个加分项 10分
@@ -178,7 +179,7 @@ export const defaultFormData: FormData = {
   </岗位信息>`,
       },
     ],
-    score: 10,
+    score: 0,
     targetRole: '',
     exclude: '',
     resumeFile: '',
@@ -262,5 +263,5 @@ export const defaultFormData: FormData = {
   delayDeliveryInterval: 5,
   delayDeliveryPageNext: 60,
 
-  version: '20261226',
+  version: '20261227',
 }

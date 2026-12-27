@@ -115,10 +115,17 @@ export function parseFiltering(content: string) {
   const rating = (data?.positive?.score ?? 0) - (data?.negative?.score ?? 0)
   const reject = res?.reject === true
   const rejectReason = typeof res?.rejectReason === 'string' ? res.rejectReason.trim() : ''
+  // 解析失败（非 JSON / 空响应 / 缺少有效字段）时不能当作 0 分直接过滤，
+  // 否则模型输出稍有偏差就会导致所有岗位被静默跳过
+  const parseFailed =
+    !res ||
+    (res.reject === undefined && !Array.isArray(res.negative) && !Array.isArray(res.positive))
 
-  const message = reject
-    ? `AI硬性排除${rejectReason ? `: ${rejectReason}` : ''}`
-    : `分数${rating}\n消极:${data?.negative?.reason}\n\n积极:${data?.positive?.reason}`
+  const message = parseFailed
+    ? 'AI筛选输出解析失败，已放行'
+    : reject
+      ? `AI硬性排除${rejectReason ? `: ${rejectReason}` : ''}`
+      : `分数${rating}\n消极:${data?.negative?.reason}\n\n积极:${data?.positive?.reason}`
 
-  return { res, message, rating, data, reject, rejectReason }
+  return { res, message, rating, data, reject, rejectReason, parseFailed }
 }

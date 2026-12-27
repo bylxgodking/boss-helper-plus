@@ -95,6 +95,16 @@ interface IncomingMsg {
   securityId: string
 }
 
+interface TurnTask {
+  uid: number
+  msgs: IncomingMsg[]
+  /** 会话最后一条消息 mid，用于栈内按时间排序（最后发消息者优先） */
+  lastMid: number
+  startedAt: number
+  stage: string
+  stageAt: number
+}
+
 const running = ref(false)
 const pending = ref<IncomingMsg[]>([])
 
@@ -337,6 +347,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   const jobInfoAttempted = new Set<number>()
   const lastRepliedByUid = new Map<number, { text: string; at: number }>() // 已回复内容，避免重复回
   const lastClosingByUid = new Map<number, number>() // 已发过拒绝收尾的时间，避免重复收尾
+  // 待处理对话栈：按会话最后一条消息 mid 升序排列，pop() 取 mid 最大者
+  // 即「最后发消息的 HR 最先回复」；处理期间新到的实时消息会压到栈顶优先处理
+  const turnStack: TurnTask[] = []
+  let processorRunning = false
+  let processorGen = 0
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
   let init: Promise<void>
@@ -348,13 +363,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let mqttDisconnectCount = 0
   let mqttDisconnectWindowStart = 0
   const dupSkipLogged = new Set<string>()
-  let activeTask: {
-    uid: number
-    msgs: IncomingMsg[]
-    startedAt: number
-    stage: string
-    stageAt: number
-  } | null = null
+  let activeTask: TurnTask | null = null
 
   function setTaskStage(stage: string) {
     if (activeTask) {
@@ -594,6 +603,10 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   geek.onStatus = (event, detail) => {
     const now = Date.now()
+    const reason =
+      detail && typeof detail === 'object' && 'reason' in detail
+        ? String((detail as { reason?: unknown }).reason ?? '')
+        : ''
     if (event === 'connect') {
       consecutiveSendFailures = 0
       // 稳定连接时补记一条；反复闪断期间不刷屏
@@ -610,7 +623,8 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       mqttDisconnectCount++
       if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
         lastMqttDisconnectLogAt = now
-        pushAutoReplyLog('warn', 'batch', 'MQTT 连接断开，正在按退避重连', {
+        pushAutoReplyLog('warn', 'batch', `MQTT 连接断开（${reason || '未知原因'}），正在按退避重连`, {
+          reason: reason || '未知原因',
           count: mqttDisconnectCount,
         })
       }
@@ -1256,41 +1270,74 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     return false
   }
 
-  /** 将一次对话加入串行处理链；若已停止则放回积压队列 */
-  function scheduleTurn(uid: number, msgs: IncomingMsg[]) {
-    const task = { uid, msgs, startedAt: Date.now(), stage: 'queued', stageAt: Date.now() }
-    processing = processing
-      .then(async () => {
-        activeTask = task
-        try {
-          if (!running.value) {
-            msgs.forEach((m) => {
-              pending.value.push(m)
-              seenMids.add(m.mid)
-            })
-            void savePending()
-            refreshAutoReplyToolbar()
-            return
-          }
-          let handled = false
+  /** 按 lastMid 升序插入栈，保证栈顶始终是最后发消息的会话 */
+  function pushTask(task: TurnTask) {
+    let i = turnStack.length
+    while (i > 0 && turnStack[i - 1]!.lastMid > task.lastMid) i--
+    turnStack.splice(i, 0, task)
+  }
+
+  /** 串行消费栈：每次从栈顶弹出最后发消息的对话来处理；新到的实时消息会压到栈顶优先 */
+  function kickProcessor() {
+    if (processorRunning) return
+    const gen = ++processorGen
+    processorRunning = true
+    processing = (async () => {
+      try {
+        while (running.value && turnStack.length > 0 && gen === processorGen) {
+          const task = turnStack.pop()!
+          activeTask = task
           try {
-            handled = await handleTurn(uid, msgs)
-          } catch (e) {
-            pushAutoReplyLog('error', 'error', '对话任务异常', { uid, error: String(e) })
+            if (!running.value) {
+              task.msgs.forEach((m) => {
+                pending.value.push(m)
+                seenMids.add(m.mid)
+              })
+              void savePending()
+              refreshAutoReplyToolbar()
+              continue
+            }
+            let handled = false
+            try {
+              handled = await handleTurn(task.uid, task.msgs)
+            } catch (e) {
+              pushAutoReplyLog('error', 'error', '对话任务异常', {
+                uid: task.uid,
+                error: String(e),
+              })
+            }
+            if (handled) {
+              await markProcessed(task.msgs.map((m) => m.mid))
+            } else {
+              // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
+              task.msgs.forEach((m) => seenMids.delete(m.mid))
+            }
+          } finally {
+            if (activeTask === task) activeTask = null
           }
-          if (handled) {
-            await markProcessed(msgs.map((m) => m.mid))
-          } else {
-            // 未真正处理（如自动回复未启用/模型未配置/发送失败）：不标记已处理，下次扫描可重试
-            msgs.forEach((m) => seenMids.delete(m.mid))
-          }
-        } finally {
-          if (activeTask === task) activeTask = null
         }
-      })
-      .catch((e) => {
-        pushAutoReplyLog('error', 'error', '对话任务异常', { uid, error: String(e) })
-      })
+      } catch (e) {
+        pushAutoReplyLog('error', 'error', '回复队列异常', { error: String(e) })
+      } finally {
+        if (gen === processorGen) processorRunning = false
+      }
+    })()
+  }
+
+  /** 将一次对话压入待处理栈；若已停止则放回积压队列 */
+  function scheduleTurn(uid: number, msgs: IncomingMsg[]) {
+    if (!msgs.length) return
+    const lastMid = msgs.reduce((max, m) => Math.max(max, Number(m.mid) || 0), 0)
+    const task: TurnTask = {
+      uid,
+      msgs,
+      lastMid,
+      startedAt: Date.now(),
+      stage: 'queued',
+      stageAt: Date.now(),
+    }
+    pushTask(task)
+    kickProcessor()
   }
 
   /** 滚动合并窗口到期：把同一 HR 的连续消息作为一次对话处理 */
@@ -1560,13 +1607,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           scheduleTurn(uid, unreplied)
           turns++
           msgCount += unreplied.length
-          // 逐会话串行处理；等待期间新来的实时消息会插到当前任务后面优先处理
-          if (running.value) await processing
         } catch (e) {
           pushAutoReplyLog('warn', 'batch', '扫描会话历史失败', { uid, error: String(e) })
         }
       }
-      // 等本批回复处理完再处理下一批
+      // 本批全部压栈后再等回复处理完：栈内按 lastMid 弹出，最后发消息的 HR 先回复
       if (running.value) await processing
       if (running.value && offset + MAX_SCAN_CONVERSATIONS < targets.length) await delay(2000)
     }
@@ -1588,11 +1633,18 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   function clearTimers() {
     for (const timer of turnTimers.values()) clearTimeout(timer)
     turnTimers.clear()
-    // 合并窗口内尚未处理的消息转入积压，避免停止时丢失
+    // 合并窗口与待处理栈内尚未处理的消息转入积压，避免停止时丢失
     for (const msgs of turnBuffers.values()) {
       pending.value.push(...msgs)
     }
     turnBuffers.clear()
+    // 作废旧消费循环，栈内任务退回积压
+    processorGen++
+    processorRunning = false
+    processing = Promise.resolve()
+    for (const task of turnStack.splice(0)) {
+      pending.value.push(...task.msgs)
+    }
     turnBufferedAt.clear()
     void savePending()
   }
@@ -1672,14 +1724,23 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     if (activeTask && now - activeTask.stageAt > 60_000) {
       const stuck = activeTask
       activeTask = null
+      // 作废旧消费循环，清空栈并把未处理消息退回积压，允许新消息重新触发消费
+      processorGen++
+      processorRunning = false
       processing = Promise.resolve()
       stuck.msgs.forEach((m) => seenMids.delete(m.mid))
+      for (const task of turnStack.splice(0)) {
+        task.msgs.forEach((m) => seenMids.delete(m.mid))
+        pending.value.push(...task.msgs)
+      }
+      void savePending()
       pushAutoReplyLog('error', 'error', '处理队列卡住超过60秒，已重置队列', {
         uid: stuck.uid,
         mids: stuck.msgs.map((m) => m.mid),
         stage: stuck.stage,
         elapsedMs: now - stuck.startedAt,
       })
+      refreshAutoReplyToolbar()
     }
   }, 5000)
 

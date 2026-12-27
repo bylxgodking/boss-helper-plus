@@ -34,7 +34,7 @@ const model = useModel()
 const currentModel = ref(conf.formData[props.data].model)
 const modelItems = computed(() => model.modelData.value.map((v) => v as SelectMenuItem))
 
-const score = ref(props.data === 'aiFiltering' ? (conf.formData[props.data].score ?? 10) : 10)
+const score = ref(props.data === 'aiFiltering' ? (conf.formData[props.data].score ?? 0) : 0)
 const targetRole = ref(
   props.data === 'aiFiltering' ? (conf.formData.aiFiltering.targetRole ?? '') : '',
 )
@@ -451,7 +451,10 @@ const testModelRef = useTemplateRef('testModel')
   <section class="flex min-w-0 flex-col gap-4">
     <div class="flex min-w-0 flex-col gap-4">
       <div v-if="data === 'aiFiltering'" class="flex flex-col gap-3">
-        <UFormField label="过滤分数" help="AI 正负分合计低于该分数时跳过岗位；硬性排除优先于分数">
+        <UFormField
+          label="过滤分数"
+          help="AI 正负分合计低于该分数时跳过岗位；默认 0 表示仅过滤净扣分岗位，硬性排除仍优先于分数"
+        >
           <UInputNumber v-model="score" :min="-100" :max="100" size="sm" placeholder="请输入分数" />
         </UFormField>
         <UFormField
