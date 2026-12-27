@@ -2,7 +2,9 @@ import type { LogEvent } from 'devlog-ui'
 
 import { logger } from '@/utils/logger'
 
+import './three.min.js'
 import './officeScene'
+import './officeScene3d'
 
 type OfficeStatus = 'thinking' | 'executing' | 'replying' | 'waiting' | 'done' | 'error'
 interface OfficeAgent {
@@ -17,24 +19,64 @@ interface OfficeAnchor {
   key: string
   x: number
   y: number
-  r: number
+  r?: number
+  visible?: boolean
 }
 interface OfficeScene {
   dim: string
   setAgents(list: OfficeAgent[]): void
+  setDim(dim: string): void
   start(): void
   stop(): void
   resize(): void
   selected?: string
 }
+interface OfficeScene3D {
+  available: boolean
+  id: string
+  setAgents(list: OfficeAgent[]): void
+  setScene(id: string): void
+  start(): void
+  stop(): void
+  resize(): void
+  dispose(): void
+}
 type OfficeSceneCtor = new (
   canvas: HTMLCanvasElement,
   opts: { dim: string; onFrame: (a: OfficeAnchor[]) => void },
 ) => OfficeScene
-
+type OfficeScene3DCtor = new (
+  canvas: HTMLCanvasElement,
+  opts: {
+    scene?: string
+    quality?: string
+    agents?: OfficeAgent[]
+    onFrame?: (a: OfficeAnchor[]) => void
+  },
+) => OfficeScene3D
+type OfficeDim = '2d' | 'iso' | '3d'
+const OFFICE_VIEW_KEY = '__BH_OFFICE_VIEW__'
+const OFFICE_SCENE_KEY = '__BH_OFFICE_SCENE__'
 function getOfficeSceneClass(): OfficeSceneCtor | null {
-  const api = (globalThis as any).AgentOfficeScene as { Scene?: OfficeSceneCtor } | undefined
+  const api = (globalThis as any).AgentOfficeScene as
+    | { Scene?: OfficeSceneCtor }
+    | undefined
   return api?.Scene ?? null
+}
+
+function getOfficeScene3DClass(): OfficeScene3DCtor | null {
+  const api = (globalThis as any).AgentOfficeScene3D as
+    | (OfficeScene3DCtor & { SCENE_IDS?: string[]; SCENES?: Record<string, { label?: string }> })
+    | undefined
+  return typeof api === 'function' ? (api as OfficeScene3DCtor) : null
+}
+
+function officeSceneList(): Array<{ id: string; label: string }> {
+  const api = (globalThis as any).AgentOfficeScene3D as
+    | { SCENE_IDS?: string[]; SCENES?: Record<string, { label?: string }> }
+    | undefined
+  const ids = api?.SCENE_IDS ?? []
+  return ids.map((id) => ({ id, label: api?.SCENES?.[id]?.label ?? id }))
 }
 
 /**
@@ -345,8 +387,14 @@ export function agentBoardSetSystem(patch: Partial<BoardSystem>) {
 // ─────────────────── 像素办公室（两个 AI 小人） ───────────────────
 
 let officeScene: OfficeScene | null = null
+let officeScene3d: OfficeScene3D | null = null
+let officeDim: OfficeDim = '2d'
+let officeScene3dId = 'office'
+let officeScene3dFailed = false
 let officeCanvas: HTMLCanvasElement | null = null
+let officeCanvas3d: HTMLCanvasElement | null = null
 let officeTagsEl: HTMLElement | null = null
+let officeDimBarEl: HTMLElement | null = null
 const officeTags = new Map<string, HTMLElement>()
 const OFFICE_TAG: Record<OfficeStatus, string> = {
   thinking: '思考中',
@@ -404,10 +452,15 @@ function buildOfficeAgents(): OfficeAgent[] {
   ]
 }
 
+let lastOfficeAgentsSig = ''
+
 function syncOfficeAgents() {
-  if (!officeScene) return
   const list = buildOfficeAgents()
-  officeScene.setAgents(list)
+  const sig = list.map((a) => `${a.key}|${a.status}|${a.idle ? 1 : 0}|${a.title}`).join('\n')
+  if (sig === lastOfficeAgentsSig) return
+  lastOfficeAgentsSig = sig
+  officeScene?.setAgents(list)
+  officeScene3d?.setAgents(list)
   for (const a of list) {
     let tag = officeTags.get(a.key)
     if (!tag) {
@@ -438,6 +491,7 @@ function placeOfficeTags(anchors: OfficeAnchor[]) {
   if (!officeTagsEl) return
   const seen = new Set<string>()
   for (const p of anchors) {
+    if (p.visible === false) continue
     const tag = officeTags.get(p.key)
     if (!tag) continue
     seen.add(p.key)
@@ -449,17 +503,162 @@ function placeOfficeTags(anchors: OfficeAnchor[]) {
   }
 }
 
+function office3dOnFrame(anchors: OfficeAnchor[]) {
+  if (boardVisible && activeTab === 'office' && officeDim === '3d' && !document.hidden) {
+    placeOfficeTags(anchors)
+  }
+}
+
 function ensureOfficeScene() {
   if (officeScene || !officeCanvas) return
   const Scene = getOfficeSceneClass()
   if (!Scene) return
   officeScene = new Scene(officeCanvas, {
-    dim: '2d',
+    dim: officeDim === '3d' ? '2d' : officeDim === 'iso' ? '3d' : '2d',
     onFrame: (anchors) => {
-      if (boardVisible && activeTab === 'office' && !document.hidden) placeOfficeTags(anchors)
+      if (boardVisible && activeTab === 'office' && officeDim !== '3d' && !document.hidden) {
+        placeOfficeTags(anchors)
+      }
     },
   })
+  lastOfficeAgentsSig = ''
   syncOfficeAgents()
+}
+
+function ensureOffice3D(): OfficeScene3D | null {
+  if (officeScene3d && !officeScene3d.available) {
+    try {
+      officeScene3d.dispose()
+    } catch {
+      // ignore
+    }
+    officeScene3d = null
+  }
+  if (officeScene3d) return officeScene3d
+  if (officeScene3dFailed || !officeCanvas3d) return null
+  const Scene3D = getOfficeScene3DClass()
+  if (!Scene3D) {
+    officeScene3dFailed = true
+    return null
+  }
+  // 3D 需要预先设置统一画布大小，避免从 hidden 状态切过来时尺寸为 0
+  try {
+    officeScene3d = new Scene3D(officeCanvas3d, {
+      scene: officeScene3dId,
+      quality: 'high',
+      agents: buildOfficeAgents(),
+      onFrame: office3dOnFrame,
+    })
+  } catch {
+    officeScene3d = null
+  }
+  if (!officeScene3d || !officeScene3d.available) {
+    officeScene3dFailed = true
+    try {
+      officeScene3d?.dispose()
+    } catch {
+      // ignore
+    }
+    officeScene3d = null
+    return null
+  }
+  return officeScene3d
+}
+
+/** 切换办公室视图：2D 俯视 / ISO 等距 / 3D 实景（WebGL） */
+function applyOfficeDim(dim: OfficeDim) {
+  officeDim = dim
+  try {
+    localStorage.setItem(OFFICE_VIEW_KEY, dim)
+  } catch {
+    // ignore
+  }
+  if (!host) return
+  const inOffice = boardVisible && activeTab === 'office'
+  const want3d = dim === '3d'
+  const s3 = inOffice && want3d ? ensureOffice3D() : null
+  if (inOffice && want3d && !s3) {
+    // WebGL 不可用时回退到 ISO 等距，不白屏
+    officeScene3dFailed = true
+    return applyOfficeDim('iso')
+  }
+  if (officeCanvas) officeCanvas.hidden = want3d
+  if (officeCanvas3d) officeCanvas3d.hidden = !want3d
+  if (want3d && s3) {
+    officeScene?.stop()
+    s3.resize()
+    s3.start()
+    syncOfficeAgents()
+  } else {
+    officeScene3d?.stop()
+    ensureOfficeScene()
+    if (officeScene) {
+      officeScene.setDim(dim === 'iso' ? '3d' : '2d')
+      officeScene.resize()
+      if (inOffice) officeScene.start()
+      syncOfficeAgents()
+    }
+  }
+  renderOfficeDimBar()
+}
+
+function renderOfficeDimBar() {
+  if (!officeDimBarEl) return
+  const dims: Array<{ key: OfficeDim; label: string }> = [
+    { key: '2d', label: '2D 俯视' },
+    { key: 'iso', label: 'ISO 等距' },
+    { key: '3d', label: '3D 实景' },
+  ]
+  const sceneOpts = officeSceneList()
+  officeDimBarEl.innerHTML = `
+    <div class="ab-dim-seg">
+      ${dims
+        .map(
+          (d) =>
+            `<button type="button" class="ab-dim-btn ${officeDim === d.key ? 'on' : ''}" data-dim="${d.key}">${d.label}</button>`,
+        )
+        .join('')}
+    </div>
+    ${
+      officeDim === '3d'
+        ? `<select class="ab-scene-select" id="ab-office-scene">
+            ${sceneOpts
+              .map(
+                (s) =>
+                  `<option value="${esc(s.id)}" ${officeScene3dId === s.id ? 'selected' : ''}>${esc(s.label)}</option>`,
+              )
+              .join('')}
+          </select>`
+        : ''
+    }
+    <span class="ab-office-hint">${
+      officeDim === '3d'
+        ? officeScene3dFailed
+          ? 'WebGL 不可用，已回退'
+          : '拖拽旋转视角 · 滚轮缩放'
+        : '可拖拽平移 · 滚轮缩放'
+    }</span>
+  `
+  officeDimBarEl.querySelectorAll<HTMLElement>('.ab-dim-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dim = btn.dataset.dim as OfficeDim | undefined
+      if (dim && dim !== officeDim) applyOfficeDim(dim)
+    })
+  })
+  const sel = officeDimBarEl.querySelector<HTMLSelectElement>('#ab-office-scene')
+  sel?.addEventListener('change', () => {
+    officeScene3dId = sel.value || 'office'
+    try {
+      localStorage.setItem(OFFICE_SCENE_KEY, officeScene3dId)
+    } catch {
+      // ignore
+    }
+    try {
+      officeScene3d?.setScene(officeScene3dId)
+    } catch {
+      // ignore
+    }
+  })
 }
 
 export function agentBoardPushEvent(
@@ -555,13 +754,32 @@ const STYLE = `
   .ab-stat.bad .ab-dot { background: #fb7185; }
   .ab-dot { width: 6px; height: 6px; border-radius: 50%; background: #64748b; }
   /* 像素办公室视图 */
+  .ab-office-bar {
+    display: flex; align-items: center; gap: 8px; padding: 8px 14px 0;
+  }
+  .ab-dim-seg {
+    display: inline-flex; border: 1px solid #334155; border-radius: 8px;
+    overflow: hidden; background: #0f172a;
+  }
+  .ab-dim-btn {
+    border: 0; background: transparent; color: #94a3b8; font-size: 11px;
+    padding: 4px 10px; cursor: pointer;
+  }
+  .ab-dim-btn:hover { color: #e2e8f0; }
+  .ab-dim-btn.on { background: #0c4a6e; color: #7dd3fc; font-weight: 600; }
+  .ab-scene-select {
+    background: #0f172a; color: #cbd5e1; border: 1px solid #334155;
+    border-radius: 8px; font-size: 11px; padding: 4px 8px; outline: none;
+  }
+  .ab-office-hint { margin-left: auto; font-size: 10px; color: #64748b; }
   .ab-office {
-    position: relative; height: 380px; margin: 10px 14px; border-radius: 8px;
+    position: relative; height: 380px; margin: 8px 14px 10px; border-radius: 8px;
     border: 6px solid #475569; background: #1b1f2a; overflow: hidden;
     box-shadow: inset 0 0 0 2px #94a3b8, 0 6px 20px rgba(0,0,0,.35);
   }
   .ab-office canvas { display: block; width: 100%; height: 100%; cursor: grab; }
-  .ab-otags { position: absolute; inset: 0; pointer-events: none; }
+  .ab-office canvas[hidden] { display: none; }
+  .ab-otags { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
   .ab-otag {
     position: absolute; left: 0; top: 0; display: inline-flex; align-items: center; gap: 5px;
     padding: 2px 8px 2px 6px; border-radius: 999px; white-space: nowrap;
@@ -947,12 +1165,10 @@ function setTab(tab: 'office' | 'greeting' | 'reply') {
   if (r) r.style.display = tab === 'reply' ? 'block' : 'none'
   renderTabs()
   if (tab === 'office') {
-    ensureOfficeScene()
-    officeScene?.resize()
-    syncOfficeAgents()
-    officeScene?.start()
+    applyOfficeDim(officeDim)
   } else {
     officeScene?.stop()
+    officeScene3d?.stop()
   }
   if (tab === 'greeting') renderGreeting()
   if (tab === 'reply') renderRows()
@@ -987,8 +1203,10 @@ function ensureHost() {
     <div class="ab-tabs" id="ab-tabs"></div>
     <div class="ab-system" id="ab-system"></div>
     <div id="ab-office-body">
+      <div class="ab-office-bar" id="ab-office-bar"></div>
       <div class="ab-office">
         <canvas id="ab-office-canvas"></canvas>
+        <canvas id="ab-office-canvas3d" hidden></canvas>
         <div class="ab-otags" id="ab-otags"></div>
       </div>
       <div class="ab-office-legend">
@@ -1012,7 +1230,9 @@ function ensureHost() {
   `
   shadow.append(style, root)
   officeCanvas = shadow.querySelector<HTMLCanvasElement>('#ab-office-canvas')
+  officeCanvas3d = shadow.querySelector<HTMLCanvasElement>('#ab-office-canvas3d')
   officeTagsEl = shadow.getElementById('ab-otags')
+  officeDimBarEl = shadow.getElementById('ab-office-bar')
   greetingBodyEl = shadow.getElementById('ab-greeting')
   replyBodyEl = shadow.getElementById('ab-reply-body')
   rowsEl = shadow.getElementById('ab-rows')
@@ -1043,6 +1263,7 @@ function ensureHost() {
   renderRows()
   renderSystem()
   renderEvents()
+  renderOfficeDimBar()
   if (!tickTimer) tickTimer = setInterval(renderTimers, 1000)
 }
 
@@ -1060,11 +1281,20 @@ export function agentBoardToggle(force?: boolean) {
   } else if (host) {
     host.style.display = 'none'
     officeScene?.stop()
+    officeScene3d?.stop()
   }
 }
 
 export function agentBoardMount() {
   subscribeLogger()
+  try {
+    const savedDim = localStorage.getItem(OFFICE_VIEW_KEY)
+    if (savedDim === '2d' || savedDim === 'iso' || savedDim === '3d') officeDim = savedDim
+    const savedScene = localStorage.getItem(OFFICE_SCENE_KEY)
+    if (savedScene) officeScene3dId = savedScene
+  } catch {
+    // ignore
+  }
   if (!document.body) {
     document.addEventListener('DOMContentLoaded', () => ensureHost(), { once: true })
   } else {

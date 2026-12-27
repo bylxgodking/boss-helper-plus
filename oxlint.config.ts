@@ -13,7 +13,13 @@ export default defineConfig({
     'import/consistent-type-specifier-style': 'error',
     'typescript/no-redundant-type-constituents': 'off',
   },
-  ignorePatterns: ['*.min.js', '/packages', '/.claude', '/src/entrypoints/boss/officeScene.ts'],
+  ignorePatterns: [
+    '*.min.js',
+    '/packages',
+    '/.claude',
+    '/src/entrypoints/boss/officeScene.ts',
+    '/src/entrypoints/boss/officeScene3d.ts',
+  ],
   options: {
     typeAware: true,
   },
