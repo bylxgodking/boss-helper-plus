@@ -5,6 +5,7 @@ import {
   autoReplyLogs,
   autoReplyStats,
   clearAutoReplyLogs,
+  formatAutoReplyDetail,
   loadAutoReplyLogs,
   loadAutoReplyStats,
 } from '@/entrypoints/boss/autoReplyLog'
@@ -44,7 +45,7 @@ onUnmounted(() => {
       <div v-for="e in entries" :key="e.id" class="bh-ar-tab-item" :class="`level-${e.level}`">
         <div class="bh-ar-tab-meta">{{ e.time }} · {{ e.action }}</div>
         <div class="bh-ar-tab-msg">{{ e.message }}</div>
-        <div v-if="e.detail" class="bh-ar-tab-detail">{{ e.detail }}</div>
+        <div v-if="e.detail" class="bh-ar-tab-detail">{{ formatAutoReplyDetail(e.detail) }}</div>
       </div>
     </div>
   </div>

@@ -5,7 +5,7 @@ import { getUuid } from '@/utils'
 import { ProtoBufferMessage } from './geek-chat-core'
 
 export class GeekChatClientManager {
-  client!: mqtt.MqttClient
+  client?: mqtt.MqttClient
   msgBuilder!: ProtoBufferMessage
   /** 收到服务器下发的 ChatProtocol 时回调（用于自动回复 HR / 自动发简历） */
   onMessage?: (protocol: any) => void
@@ -16,6 +16,23 @@ export class GeekChatClientManager {
   private reconnectTimer?: ReturnType<typeof setTimeout>
   private retryDelay = 1000
   private connectedAt = 0
+  /** 主动断开/重建连接的原因，供 onStatus 传递可读的断开原因 */
+  private disconnectReason?: string
+  /** 最近一次底层 WebSocket 关闭信息，用于判断被动断开原因 */
+  private lastWsClose?: { code: number; reason: string; wasClean: boolean }
+
+  private describeWsClose(close?: { code: number; reason: string; wasClean: boolean }): string {
+    if (!close) return 'WebSocket 连接已关闭'
+    const codeDesc: Record<number, string> = {
+      1000: '正常关闭',
+      1001: '页面离开/服务端关闭',
+      1006: '异常断开（网络中断或被服务端强制断开）',
+      1008: '策略违规/鉴权失败（可能被平台风控）',
+      1011: '服务端内部错误',
+    }
+    const desc = codeDesc[close.code] || `关闭码 ${close.code}`
+    return `WebSocket ${desc}${close.reason ? `（${close.reason}）` : ''}`
+  }
 
   private scheduleReconnect() {
     if (this.reconnectTimer) return
@@ -44,7 +61,10 @@ export class GeekChatClientManager {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = undefined
     }
-    this.client?.end(true)
+    // 先解除旧 client 引用，避免其 close/error 回调被误报成一次「连接断开」并触发重复重连
+    const oldClient = this.client
+    this.client = undefined
+    oldClient?.end(true)
     this.connecting = this.initConnection()
     try {
       await this.connecting
@@ -109,6 +129,7 @@ export class GeekChatClientManager {
         const subProtocols = wt ? [wt] : ['mqtt']
         const socket = new WebSocket(url, subProtocols)
         socket.addEventListener('close', ({ code, reason, wasClean }) => {
+          this.lastWsClose = { code, reason, wasClean }
           logger.warn('消息发送ws: WebSocket 关闭', { code, reason, wasClean })
         })
         return socket
@@ -118,6 +139,8 @@ export class GeekChatClientManager {
     this.client = client
     client.on('connect', () => {
       this.connectedAt = Date.now()
+      this.disconnectReason = undefined
+      this.lastWsClose = undefined
       this.onStatus?.('connect', { retryDelayMs: this.retryDelay })
       try {
         const cookie = document.cookie
@@ -185,14 +208,16 @@ export class GeekChatClientManager {
       }
     })
     client.on('close', () => {
-      logger.warn('消息发送ws: MQTT 连接关闭')
+      const reason = this.disconnectReason || this.describeWsClose(this.lastWsClose)
+      logger.warn('消息发送ws: MQTT 连接关闭', { reason })
       if (this.client !== client) return
-      this.onStatus?.('close')
+      this.onStatus?.('close', { reason })
       this.scheduleReconnect()
     })
     client.on('offline', () => {
-      logger.warn('消息发送ws: MQTT 离线')
-      if (this.client === client) this.onStatus?.('offline')
+      const reason = this.disconnectReason || this.describeWsClose(this.lastWsClose)
+      logger.warn('消息发送ws: MQTT 离线', { reason })
+      if (this.client === client) this.onStatus?.('offline', { reason })
     })
     client.on('error', (error) => {
       logger.error('消息发送ws: MQTT 错误', error)
@@ -200,6 +225,7 @@ export class GeekChatClientManager {
         client.end(true)
         return
       }
+      this.disconnectReason = `MQTT 错误：${error?.message || String(error)}`
       this.onStatus?.('error', error)
       client.end(true)
       this.scheduleReconnect()
@@ -264,6 +290,7 @@ export class GeekChatClientManager {
       }
       const timer = setTimeout(() => {
         finish(new Error('等待消息业务回执超时，发送结果未确认，请勿直接重复发送'))
+        this.disconnectReason = '发送消息等待业务回执超时，主动断开重连'
         client.end(true)
         this.scheduleReconnect()
       }, 15000)

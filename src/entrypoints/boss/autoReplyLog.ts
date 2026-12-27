@@ -61,6 +61,60 @@ const ACTION_LABEL: Record<AutoReplyLogAction, string> = {
   need_human: '待人工',
 }
 
+/** detail 技术字段名 → 中文标签，避免日志里全是 uid/mid/stage 等裸字段 */
+const DETAIL_KEY_LABEL: Record<string, string> = {
+  uid: '用户ID',
+  selfUid: '本人ID',
+  mid: '消息ID',
+  mids: '消息ID',
+  droppedMids: '过滤的消息ID',
+  index: '第几条',
+  total: '共几条',
+  stage: '阶段',
+  elapsedMs: '耗时(ms)',
+  reason: '原因',
+  count: '断开次数',
+  text: '消息内容',
+  hrMessage: 'HR消息',
+  reply: '回复内容',
+  replies: '回复内容',
+  action: 'AI动作',
+  model: '模型',
+  jobName: '岗位',
+  jobTitle: '岗位',
+  hrTitle: 'HR头衔',
+  hrName: 'HR',
+  company: '企业',
+  brandName: '企业',
+  contact: '联系人',
+  resumeId: '简历ID',
+  resumeName: '简历',
+  resumeEnable: '自动发简历',
+  securityId: '安全凭证',
+  error: '错误',
+  apiError: '接口错误',
+  pending: '积压数',
+  sent: '已发送',
+  raw: 'AI原始返回',
+  history: '历史对话',
+  jobInfo: '岗位信息',
+}
+
+/** 队列看门狗阶段名 → 中文 */
+const STAGE_LABEL: Record<string, string> = {
+  queued: '排队中',
+  getFriend: '获取联系人',
+  jobInfo: '获取岗位信息',
+  ai: '调用AI',
+  send: '发送消息',
+}
+
+/** 由自动回复控制器注册「uid → 人类可读名片」解析器，日志自动带上 HR/岗位身份 */
+let contactResolver: ((uid: number) => string | undefined) | null = null
+export function setContactResolver(fn: ((uid: number) => string | undefined) | null) {
+  contactResolver = fn
+}
+
 export interface AutoReplyStats {
   /** 剩余未回消息数 */
   remaining: number
@@ -407,8 +461,8 @@ function escHtml(s: string): string {
   )
 }
 
-/** 把 JSON 字符串美化成易读的多行 key: value，避免一坨转义 JSON */
-function formatDetail(detail?: string): string | undefined {
+/** 把 JSON 字符串美化成易读的多行「中文标签: 值」，避免一坨转义 JSON 和裸字段 */
+export function formatAutoReplyDetail(detail?: string): string | undefined {
   if (!detail) return undefined
   const trimmed = detail.trim()
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -416,7 +470,14 @@ function formatDetail(detail?: string): string | undefined {
       const obj = JSON.parse(trimmed)
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         return Object.entries(obj)
-          .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+          .map(([k, v]) => {
+            const label = DETAIL_KEY_LABEL[k] || k
+            let value = typeof v === 'string' ? v : JSON.stringify(v)
+            if (k === 'stage' && typeof v === 'string' && STAGE_LABEL[v]) {
+              value = `${STAGE_LABEL[v]}（${v}）`
+            }
+            return `${label}: ${value}`
+          })
           .join('\n')
       }
       return JSON.stringify(obj, null, 2)
@@ -468,7 +529,9 @@ function renderLogsList(): string {
         )}">${escHtml(label)}</span>${escHtml(e.action)}</div>
         <div class="bh-ar-msg">${escHtml(e.message)}</div>
         ${
-          e.detail ? `<div class="bh-ar-detail">${escHtml(formatDetail(e.detail) || '')}</div>` : ''
+          e.detail
+            ? `<div class="bh-ar-detail">${escHtml(formatAutoReplyDetail(e.detail) || '')}</div>`
+            : ''
         }
       </div>`
     })
@@ -589,13 +652,26 @@ export function pushAutoReplyLog(
   message: string,
   detail?: unknown,
 ) {
+  // 带 uid 的日志自动补上「联系人」名片，避免只看到一串看不懂的 uid/mid
+  let enriched = detail
+  if (
+    contactResolver &&
+    detail &&
+    typeof detail === 'object' &&
+    !Array.isArray(detail) &&
+    'uid' in detail
+  ) {
+    const uid = Number((detail as { uid?: unknown }).uid)
+    const contact = Number.isFinite(uid) && uid > 0 ? contactResolver(uid) : undefined
+    if (contact) enriched = { contact, ...(detail as Record<string, unknown>) }
+  }
   const entry: AutoReplyLogEntry = {
     id: nextId++,
     time: formatTime(),
     level,
     action,
     message,
-    detail: stringifyDetail(detail),
+    detail: stringifyDetail(enriched),
   }
   autoReplyLogs.value.push(entry)
   if (autoReplyLogs.value.length > MAX_LOGS) {

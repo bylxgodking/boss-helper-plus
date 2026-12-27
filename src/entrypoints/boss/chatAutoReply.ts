@@ -13,6 +13,7 @@ import {
   refreshAutoReplyToolbar,
   registerAutoReplyToolbar,
   setAutoReplyStats,
+  setContactResolver,
 } from './autoReplyLog'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
@@ -591,6 +592,22 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     return cached
   }
 
+  /** 拼出人类可读的「HR + 企业 + 岗位」名片，避免日志里只有 uid/mid 看不懂是谁 */
+  function describeContact(uid: number): string | undefined {
+    const friend = friends.get(uid)
+    const job = jobInfoByUid.get(uid)
+    const who = friend?.name || friend?.brandName || ''
+    const title = friend?.title || ''
+    const company = friend?.brandName || job?.company || ''
+    const jobBits = [job?.title, job?.salary, job?.location].filter(Boolean).join(' ')
+    const parts = [who, title ? `（${title}）` : ''].filter(Boolean)
+    const head = parts.join('')
+    const org = company && company !== who ? company : ''
+    const header = [head || `uid=${uid}`, org].filter(Boolean).join(' · ')
+    return jobBits ? `${header}｜${jobBits}` : header
+  }
+
+  setContactResolver(describeContact)
   mountAutoReplyLogPanel()
 
   registerAutoReplyToolbar(
@@ -603,10 +620,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
 
   geek.onStatus = (event, detail) => {
     const now = Date.now()
-    const reason =
+    const rawReason =
       detail && typeof detail === 'object' && 'reason' in detail
-        ? String((detail as { reason?: unknown }).reason ?? '')
-        : ''
+        ? (detail as { reason?: unknown }).reason
+        : undefined
+    const reason = typeof rawReason === 'string' ? rawReason : ''
     if (event === 'connect') {
       consecutiveSendFailures = 0
       // 稳定连接时补记一条；反复闪断期间不刷屏
@@ -623,10 +641,15 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       mqttDisconnectCount++
       if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
         lastMqttDisconnectLogAt = now
-        pushAutoReplyLog('warn', 'batch', `MQTT 连接断开（${reason || '未知原因'}），正在按退避重连`, {
-          reason: reason || '未知原因',
-          count: mqttDisconnectCount,
-        })
+        pushAutoReplyLog(
+          'warn',
+          'batch',
+          `MQTT 连接断开（${reason || '未知原因'}），正在按退避重连`,
+          {
+            reason: reason || '未知原因',
+            count: mqttDisconnectCount,
+          },
+        )
       }
       if (running.value && mqttDisconnectCount >= 5) {
         pushAutoReplyLog(
@@ -1031,7 +1054,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       : priorHistory
         ? `【最近对话】\n${priorHistory}\n【本轮 HR 消息】\n${hrMessageWithJob}`
         : hrMessageWithJob
-    pushAutoReplyLog('info', 'reply', `调用 AI 生成回复 (uid=${uid})`, {
+    pushAutoReplyLog('info', 'reply', `正在为「${describeContact(uid)}」调用 AI 生成回复`, {
       model: conf.aiReply.model,
       mids,
       messageCount: plainMsgs.length,
@@ -1093,16 +1116,22 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       reason = result.reason
       aiFormat = result.format
       aiAction = result.action
-      pushAutoReplyLog('info', 'reply', `AI 意图识别返回 (耗时 ${Date.now() - startAt}ms)`, {
-        uid,
-        mids,
-        elapsedMs: Date.now() - startAt,
-        format: aiFormat,
-        action: aiAction,
-        replies,
-        reason,
-        raw: aiRaw,
-      })
+      const reasonBrief = reason ? `：${reason.slice(0, 100)}` : ''
+      pushAutoReplyLog(
+        'info',
+        'reply',
+        `「${describeContact(uid)}」AI 判断${reasonBrief}（耗时 ${Date.now() - startAt}ms）`,
+        {
+          uid,
+          mids,
+          elapsedMs: Date.now() - startAt,
+          format: aiFormat,
+          action: aiAction,
+          replies,
+          reason,
+          raw: aiRaw,
+        },
+      )
     } catch (e) {
       aiFailed = true
       pushAutoReplyLog('error', 'reply', 'AI 生成回复失败，将提醒用户手动介入', {
@@ -1209,7 +1238,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     pushAutoReplyLog(
       'info',
       'reply',
-      `AI 已生成 ${replies.length} 条回复：${replies.join(' | ')}`,
+      `「${describeContact(uid)}」AI 已生成 ${replies.length} 条回复：${replies.join(' | ')}`,
       {
         uid,
         mids,
@@ -1234,7 +1263,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         mqttDisconnectWindowStart = 0
         bumpReplied(1)
         appendHistory(uid, 'me', reply)
-        pushAutoReplyLog('info', 'reply', `已发送自动回复：${reply}`, {
+        pushAutoReplyLog('info', 'reply', `已回复「${describeContact(uid)}」：${reply}`, {
           uid,
           index: sent,
           total: replies.length,
@@ -1360,11 +1389,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     if (seenMids.has(msg.mid) || processed.has(msg.mid)) return
     seenMids.add(msg.mid)
     if (source === 'live') {
+      const label = describeContact(msg.fromUid)
       pushAutoReplyLog(
         'info',
         'received',
-        `收到实时消息 mid=${msg.mid} (uid=${msg.fromUid}, type=${msg.type}, bodyType=${msg.bodyType})`,
-        { text: msg.text },
+        label
+          ? `收到「${label}」的消息：${msg.text || '（非文本消息）'}`
+          : `收到消息：${msg.text || '（非文本消息）'}`,
+        { uid: msg.fromUid, mid: msg.mid, type: msg.type, bodyType: msg.bodyType },
       )
     }
     if (!running.value) {
@@ -1734,12 +1766,17 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         pending.value.push(...task.msgs)
       }
       void savePending()
-      pushAutoReplyLog('error', 'error', '处理队列卡住超过60秒，已重置队列', {
-        uid: stuck.uid,
-        mids: stuck.msgs.map((m) => m.mid),
-        stage: stuck.stage,
-        elapsedMs: now - stuck.startedAt,
-      })
+      pushAutoReplyLog(
+        'error',
+        'error',
+        `处理「${describeContact(stuck.uid)}」卡住超过60秒（阶段：${stuck.stage}），已重置队列`,
+        {
+          uid: stuck.uid,
+          mids: stuck.msgs.map((m) => m.mid),
+          stage: stuck.stage,
+          elapsedMs: now - stuck.startedAt,
+        },
+      )
       refreshAutoReplyToolbar()
     }
   }, 5000)
