@@ -774,6 +774,7 @@ export function pushAutoReplyLog(
     level,
     `[${ACTION_LABEL[action] || action}] ${message}`,
     entry.detail,
+    'reply',
   )
 
   if (document.body) {

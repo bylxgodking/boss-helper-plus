@@ -3,9 +3,104 @@ import type { LogEvent } from 'devlog-ui'
 import { logger } from '@/utils/logger'
 
 /**
- * 多 Agent 实时看板：把每个 HR 会话当成一个 Agent，展示其在回复流水线中的实时位置与动作，
- * 带卡片滑动、脉冲心跳、事件流动画。独立于日志面板，避免耦合。
+ * 多 Agent 实时看板：本项目有两条相互独立的自动化流水线，分开呈现——
+ *  1) 打招呼 Agent（投递工作流 bossWorkflow / useDeliveryWorkflow）：筛选岗位 → 生成招呼语 → 投递
+ *  2) AI 自动回复 Agent（attachAutoReply）：逐个 HR 会话排队 → AI 决策 → 发送消息
+ * 带卡片滑动、脉冲心跳、事件流动画；调试模式放开完整日志。
  */
+
+// ─────────────────── 打招呼 Agent（投递工作流） ───────────────────
+
+export type GreetingStage =
+  | 'filter'
+  | 'detail'
+  | 'aifilter'
+  | 'greeting'
+  | 'deliver'
+  | 'bossinfo'
+  | 'send'
+  | 'done'
+
+const GREETING_STAGES: Array<{ key: GreetingStage; label: string }> = [
+  { key: 'filter', label: '多维筛选' },
+  { key: 'detail', label: '岗位详情' },
+  { key: 'aifilter', label: 'AI 过滤' },
+  { key: 'greeting', label: '招呼语生成' },
+  { key: 'deliver', label: '岗位投递' },
+  { key: 'bossinfo', label: 'Boss 信息' },
+  { key: 'send', label: '发送招呼语' },
+  { key: 'done', label: '完成' },
+]
+const GREETING_INDEX = new Map<GreetingStage, number>(
+  GREETING_STAGES.map((s, i) => [s.key, i]),
+)
+
+/** 工作流任务 id → 看板阶段 */
+const TASK_STAGE: Record<string, GreetingStage> = {
+  岗位详情获取: 'detail',
+  AI过滤: 'aifilter',
+  AI招呼语生成: 'greeting',
+  岗位投递: 'deliver',
+  Boss信息获取: 'bossinfo',
+  自定义招呼语: 'send',
+  AI招呼语: 'send',
+}
+
+export function greetingTaskStage(taskId: string): GreetingStage {
+  return TASK_STAGE[taskId] ?? 'filter'
+}
+
+export interface GreetingAgentState {
+  status: 'pending' | 'running' | 'stop' | 'error'
+  mode: string
+  stage: GreetingStage
+  action: string
+  jobName: string
+  company: string
+  current: number
+  total: number
+  success: number
+  limit: number
+  stageAt: number
+  startedAt: number
+  error?: string
+}
+
+const greeting: GreetingAgentState = {
+  status: 'pending',
+  mode: 'auto',
+  stage: 'filter',
+  action: '待机',
+  jobName: '',
+  company: '',
+  current: 0,
+  total: 0,
+  success: 0,
+  limit: 0,
+  stageAt: Date.now(),
+  startedAt: Date.now(),
+}
+
+export function greetingAgentSet(patch: Partial<GreetingAgentState>) {
+  const stageChanged = patch.stage !== undefined && patch.stage !== greeting.stage
+  Object.assign(greeting, patch)
+  if (stageChanged) greeting.stageAt = Date.now()
+  if (patch.status === 'running' && greeting.status !== 'running') {
+    greeting.startedAt = Date.now()
+  }
+  if (boardVisible && activeTab === 'greeting') renderGreeting()
+  renderTabs()
+  if (patch.action) {
+    agentBoardPushEvent(
+      patch.status === 'error' ? 'error' : 'info',
+      patch.action,
+      patch.error,
+      'greeting',
+    )
+  }
+}
+
+// ─────────────────── AI 自动回复 Agent（会话回复队列） ───────────────────
 
 export type AgentStage =
   | 'queued'
@@ -23,7 +118,6 @@ export interface AgentState {
   name: string
   stage: AgentStage
   status: AgentStatus
-  /** 正在做什么（简短中文） */
   action: string
   stageAt: number
   startedAt: number
@@ -35,6 +129,7 @@ export interface BoardEvent {
   id: number
   time: string
   level: 'info' | 'warn' | 'error' | 'debug'
+  agent: 'greeting' | 'reply' | 'system'
   text: string
   detail?: string
 }
@@ -50,7 +145,7 @@ export interface BoardSystem {
   needHuman: number
 }
 
-const STAGES: Array<{ key: AgentStage; label: string }> = [
+const REPLY_STAGES: Array<{ key: AgentStage; label: string }> = [
   { key: 'queued', label: '排队' },
   { key: 'getFriend', label: '联系人' },
   { key: 'fullHistory', label: '聊天记录' },
@@ -59,7 +154,7 @@ const STAGES: Array<{ key: AgentStage; label: string }> = [
   { key: 'send', label: '发送消息' },
   { key: 'done', label: '完成' },
 ]
-const STAGE_INDEX = new Map<AgentStage, number>(STAGES.map((s, i) => [s.key, i]))
+const STAGE_INDEX = new Map<AgentStage, number>(REPLY_STAGES.map((s, i) => [s.key, i]))
 
 const HOST_ID = 'bh-agent-board'
 const DEBUG_KEY = '__BH_LOG_LEVEL__'
@@ -72,37 +167,16 @@ const events: BoardEvent[] = []
 let nextEventId = 1
 let debugMode = false
 let boardVisible = false
+let activeTab: 'greeting' | 'reply' = 'greeting'
 let host: HTMLElement | null = null
+let greetingBodyEl: HTMLElement | null = null
+let replyBodyEl: HTMLElement | null = null
 let rowsEl: HTMLElement | null = null
 let eventsEl: HTMLElement | null = null
 let systemEl: HTMLElement | null = null
-let headerStatsEl: HTMLElement | null = null
+let tabsEl: HTMLElement | null = null
 let tickTimer: ReturnType<typeof setInterval> | undefined
 let logSubscribed = false
-
-/** 订阅底层 logger：调试模式下把全部 debug/info 日志（含 MQTT 协议帧）收进事件流 */
-function subscribeLogger() {
-  if (logSubscribed) return
-  logSubscribed = true
-  logger.subscribe((ev: LogEvent) => {
-    if (!debugMode) return
-    // 忽略本模块自身重复发出的看板诊断，以及已由 pushAutoReplyLog 单独镜像的日志
-    if (ev.message.startsWith('[Agent看板]') || ev.message.startsWith('[自动回复:')) return
-    let detail = ''
-    try {
-      if (ev.data?.length) {
-        detail = ev.data
-          .map((d) => (typeof d === 'string' ? d : JSON.stringify(d)))
-          .join(' ')
-          .slice(0, 20_000)
-      }
-    } catch {
-      detail = String(ev.data)
-    }
-    const src = ev.source?.file ? ` (${ev.source.file}:${ev.source.line})` : ''
-    agentBoardPushEvent(ev.level === 'debug' ? 'debug' : ev.level, `${ev.message}${src}`, detail)
-  })
-}
 
 const system: BoardSystem = {
   mqtt: '未知',
@@ -127,6 +201,29 @@ function esc(s: string): string {
 
 export function isDebugMode(): boolean {
   return debugMode
+}
+
+/** 订阅底层 logger：调试模式下把全部 debug/info 日志（含 MQTT 协议帧）收进事件流 */
+function subscribeLogger() {
+  if (logSubscribed) return
+  logSubscribed = true
+  logger.subscribe((ev: LogEvent) => {
+    if (!debugMode) return
+    if (ev.message.startsWith('[Agent看板]') || ev.message.startsWith('[自动回复:')) return
+    let detail = ''
+    try {
+      if (ev.data?.length) {
+        detail = ev.data
+          .map((d) => (typeof d === 'string' ? d : JSON.stringify(d)))
+          .join(' ')
+          .slice(0, 20_000)
+      }
+    } catch {
+      detail = String(ev.data)
+    }
+    const src = ev.source?.file ? ` (${ev.source.file}:${ev.source.line})` : ''
+    agentBoardPushEvent(ev.level === 'debug' ? 'debug' : ev.level, `${ev.message}${src}`, detail)
+  })
 }
 
 /** 开启/关闭调试模式：放开日志截断、捕获 MQTT 协议帧、显示完整事件详情 */
@@ -159,7 +256,7 @@ function syncDebugButton() {
   btn.className = debugMode ? 'ab-chip active' : 'ab-chip'
 }
 
-/** 注册一个 Agent（会话）及其当前状态 */
+/** 注册一个自动回复会话 Agent 及其当前状态 */
 export function agentBoardSetAgent(info: {
   uid: number
   name?: string
@@ -183,7 +280,6 @@ export function agentBoardSetAgent(info: {
     detail: info.detail ?? prev?.detail,
   }
   agents.set(info.uid, agent)
-  // 淘汰太久的已完成/失败 Agent，保留运行中与排队中的
   if (agents.size > MAX_AGENTS) {
     const removable = [...agents.values()]
       .filter((a) => a.status === 'done' || a.status === 'error')
@@ -192,30 +288,33 @@ export function agentBoardSetAgent(info: {
       agents.delete(removable[i]!.uid)
     }
   }
-  renderRows()
+  if (boardVisible && activeTab === 'reply') renderRows()
+  renderTabs()
 }
 
 export function agentBoardTouch(uid: number) {
   const a = agents.get(uid)
   if (a) a.stageAt = Date.now()
-  renderTimers()
+  if (boardVisible && activeTab === 'reply') renderTimers()
 }
 
 export function agentBoardSetSystem(patch: Partial<BoardSystem>) {
   Object.assign(system, patch)
-  renderSystem()
+  if (boardVisible) renderSystem()
 }
 
 export function agentBoardPushEvent(
   level: BoardEvent['level'],
   text: string,
   detail?: string,
+  agent: BoardEvent['agent'] = 'reply',
 ) {
   if (level === 'debug' && !debugMode) return
   const ev: BoardEvent = {
     id: nextEventId++,
     time: nowTime(),
     level,
+    agent,
     text,
     detail: debugMode ? detail : undefined,
   }
@@ -237,7 +336,7 @@ const STYLE = `
   .ab-root {
     font: 12px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
     color: #e6edf7;
-    width: 940px; max-width: calc(100vw - 24px);
+    width: 960px; max-width: calc(100vw - 24px);
     background: #0b1120; border: 1px solid #1e293b; border-radius: 12px;
     box-shadow: 0 18px 48px rgba(0,0,0,.5), 0 0 0 1px rgba(56,189,248,.08);
     overflow: hidden;
@@ -267,6 +366,23 @@ const STYLE = `
   }
   .ab-live.off { color: #94a3b8; background: rgba(148,163,184,.1); }
   .ab-live.off .dot { background: #64748b; animation: none; }
+  .ab-tabs {
+    display: flex; gap: 4px; padding: 8px 14px 0; background: #0d1527;
+    border-bottom: 1px solid #1e293b;
+  }
+  .ab-tab {
+    border: 0; border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0;
+    padding: 7px 14px; cursor: pointer; background: transparent;
+    color: #64748b; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 8px;
+  }
+  .ab-tab:hover { color: #cbd5e1; }
+  .ab-tab.on { color: #f1f5f9; border-bottom-color: #38bdf8; background: #131f36; }
+  .ab-tab .badge {
+    font-size: 10px; font-weight: 600; padding: 1px 7px; border-radius: 10px;
+    background: #1e293b; color: #94a3b8;
+  }
+  .ab-tab.on .badge { background: #0c4a6e; color: #7dd3fc; }
+  .ab-tab .badge.run { background: #064e3b; color: #6ee7b7; }
   .ab-system {
     display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px;
     background: #0f172a; border-bottom: 1px solid #1e293b;
@@ -279,9 +395,69 @@ const STYLE = `
   .ab-stat.ok .ab-dot { background: #34d399; }
   .ab-stat.bad .ab-dot { background: #fb7185; }
   .ab-dot { width: 6px; height: 6px; border-radius: 50%; background: #64748b; }
+  /* 打招呼 Agent 专属视图 */
+  .ab-greeting { padding: 14px; }
+  .ab-g-hero {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 14px;
+    padding: 12px 14px; border-radius: 10px; background: #111e36;
+    border: 1px solid #1e2d4a; margin-bottom: 12px;
+  }
+  .ab-g-job { min-width: 0; }
+  .ab-g-label { font-size: 10px; color: #64748b; margin-bottom: 3px; }
+  .ab-g-name {
+    font-size: 15px; font-weight: 700; color: #f1f5f9;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 520px;
+  }
+  .ab-g-company { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+  .ab-g-action {
+    display: inline-flex; align-items: center; gap: 7px; margin-top: 8px;
+    font-size: 12px; color: #7dd3fc; font-weight: 600;
+  }
+  .ab-g-action .pulse {
+    width: 7px; height: 7px; border-radius: 50%; background: #38bdf8;
+    animation: ab-beacon 1.4s infinite;
+  }
+  .ab-g-metrics { display: flex; gap: 8px; flex: 0 0 auto; }
+  .ab-g-metric {
+    text-align: center; padding: 6px 12px; border-radius: 8px;
+    background: #0b1120; border: 1px solid #1e2d4a; min-width: 76px;
+  }
+  .ab-g-metric b { display: block; font-size: 17px; color: #f1f5f9; font-variant-numeric: tabular-nums; }
+  .ab-g-metric span { font-size: 10px; color: #64748b; }
+  .ab-g-progress {
+    height: 5px; border-radius: 4px; background: #1e293b; overflow: hidden; margin-bottom: 12px;
+  }
+  .ab-g-progress i {
+    display: block; height: 100%; background: linear-gradient(90deg, #38bdf8, #34d399);
+    transition: width .5s ease;
+  }
+  .ab-g-phase-head { display: flex; justify-content: space-between; font-size: 10px; color: #64748b; margin-bottom: 6px; }
+  .ab-g-track {
+    display: grid; grid-template-columns: repeat(8, 1fr); gap: 6px;
+  }
+  .ab-g-cell {
+    position: relative; padding: 10px 4px; border-radius: 8px; text-align: center;
+    background: #111c32; border: 1px solid #1e2d4a; font-size: 10px; color: #64748b;
+    overflow: hidden;
+  }
+  .ab-g-cell .num { display: block; font-size: 9px; color: #475569; margin-bottom: 3px; }
+  .ab-g-cell.passed { background: #082f24; border-color: #14532d; color: #86efac; }
+  .ab-g-cell.passed .num { color: #34d399; }
+  .ab-g-cell.current {
+    background: #0c4a6e; border-color: #38bdf8; color: #e0f2fe; font-weight: 600;
+    box-shadow: 0 0 16px rgba(56,189,248,.3);
+  }
+  .ab-g-cell.current .num { color: #7dd3fc; }
+  .ab-g-cell.current::after {
+    content: ''; position: absolute; inset: 0; width: 45%;
+    background: linear-gradient(90deg, transparent, rgba(125,211,252,.22), transparent);
+    animation: ab-sweep 1.8s infinite;
+  }
+  .ab-g-cell.error { background: #450a0a; border-color: #f87171; color: #fecaca; }
+  /* 自动回复 Agent 专属视图 */
   .ab-phases {
     display: grid; grid-template-columns: 190px repeat(7, 1fr);
-    gap: 6px; padding: 8px 14px 6px; background: #0d1527;
+    gap: 6px; padding: 8px 14px 6px;
     border-bottom: 1px solid #1e293b; font-size: 10px; color: #64748b;
   }
   .ab-phase { text-align: center; position: relative; padding-bottom: 4px; }
@@ -291,7 +467,7 @@ const STYLE = `
   }
   .ab-phase.on { color: #7dd3fc; }
   .ab-phase.on::after { background: #38bdf8; box-shadow: 0 0 8px #38bdf8; }
-  .ab-rows { max-height: 300px; overflow-y: auto; padding: 6px 14px; }
+  .ab-rows { max-height: 260px; overflow-y: auto; padding: 6px 14px; }
   .ab-empty { color: #475569; text-align: center; padding: 26px 0; font-size: 12px; }
   .ab-row {
     display: grid; grid-template-columns: 190px 1fr; align-items: center;
@@ -354,13 +530,14 @@ const STYLE = `
     display: flex; align-items: center; justify-content: space-between;
     padding: 6px 14px; background: #0d1527; color: #64748b; font-size: 11px;
   }
-  .ab-events { max-height: 150px; overflow-y: auto; padding: 4px 14px 8px; }
+  .ab-events { max-height: 130px; overflow-y: auto; padding: 4px 14px 8px; }
   .ab-event {
     display: flex; gap: 8px; padding: 3px 0; font-size: 11px;
     border-bottom: 1px solid rgba(30,41,59,.4); animation: ab-slide-in .22s ease-out;
   }
   .ab-event:last-child { border-bottom: 0; }
   .ab-event .t { color: #475569; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+  .ab-event .who { flex: 0 0 auto; font-size: 10px; color: #64748b; }
   .ab-event.info .m { color: #cbd5e1; }
   .ab-event.debug .m { color: #64748b; font-family: ui-monospace, monospace; font-size: 10px; }
   .ab-event.warn .m { color: #fcd34d; }
@@ -385,8 +562,9 @@ const STYLE = `
     to { opacity: 1; transform: translateY(0); }
   }
   @media (prefers-reduced-motion: reduce) {
-    .ab-token, .ab-row, .ab-event { transition: none !important; animation: none !important; }
-    .ab-token::after, .ab-token.running::before, .ab-live .dot { animation: none !important; }
+    .ab-token, .ab-row, .ab-event, .ab-g-progress i { transition: none !important; animation: none !important; }
+    .ab-g-cell.current::after, .ab-token.running::after, .ab-token.running::before,
+    .ab-g-action .pulse, .ab-live .dot { animation: none !important; }
   }
 `
 
@@ -417,11 +595,77 @@ function elapsedText(a: AgentState): string {
   return `${Math.max(0, Math.floor((end - a.startedAt) / 1000))}s`
 }
 
+function renderTabs() {
+  if (!tabsEl) return
+  const gRun = greeting.status === 'running'
+  const rRun = [...agents.values()].filter((a) => a.status === 'running').length
+  const gBadge = gRun ? '运行中' : greeting.status === 'error' ? '异常' : '待机'
+  const rBadge = rRun ? `${rRun} 运行中` : `${agents.size} 会话`
+  tabsEl.innerHTML = `
+    <button type="button" class="ab-tab ${activeTab === 'greeting' ? 'on' : ''}" data-tab="greeting">
+      打招呼 Agent <span class="badge ${gRun ? 'run' : ''}">${gBadge}</span>
+    </button>
+    <button type="button" class="ab-tab ${activeTab === 'reply' ? 'on' : ''}" data-tab="reply">
+      AI 自动回复 Agent <span class="badge ${rRun ? 'run' : ''}">${rBadge}</span>
+    </button>
+  `
+}
+
+function renderGreeting() {
+  if (!greetingBodyEl) return
+  const idx = GREETING_INDEX.get(greeting.stage) ?? 0
+  const isRunning = greeting.status === 'running'
+  const progress = greeting.total > 0 ? Math.min(100, (greeting.current / greeting.total) * 100) : 0
+  const stateLabel =
+    greeting.status === 'running'
+      ? '运行中'
+      : greeting.status === 'stop'
+        ? '已停止'
+        : greeting.status === 'error'
+          ? '异常'
+          : '待机'
+  greetingBodyEl.innerHTML = `
+    <div class="ab-greeting">
+      <div class="ab-g-hero">
+        <div class="ab-g-job">
+          <div class="ab-g-label">当前处理岗位 · ${esc(stateLabel)}（${esc(greeting.mode)}）</div>
+          <div class="ab-g-name">${esc(greeting.jobName || '暂无处理中的岗位')}</div>
+          <div class="ab-g-company">${esc(greeting.company || '点击「开始执行」后实时显示每个岗位的处理进度')}</div>
+          <div class="ab-g-action">
+            ${isRunning ? '<i class="pulse"></i>' : ''}
+            <span>${esc(greeting.action || (isRunning ? '运行中' : '待机'))}</span>
+          </div>
+          ${greeting.error ? `<div class="ab-g-company" style="color:#fca5a5">${esc(greeting.error)}</div>` : ''}
+        </div>
+        <div class="ab-g-metrics">
+          <div class="ab-g-metric"><b>${greeting.current}/${greeting.total || '-'}</b><span>当前 / 总数</span></div>
+          <div class="ab-g-metric"><b>${greeting.success}${greeting.limit ? `/${greeting.limit}` : ''}</b><span>今日投递</span></div>
+        </div>
+      </div>
+      <div class="ab-g-progress"><i style="width:${progress}%"></i></div>
+      <div class="ab-g-phase-head"><span>投递流水线（8 个阶段）</span><span>数据来自 bossWorkflow / useDeliveryWorkflow</span></div>
+      <div class="ab-g-track">
+        ${GREETING_STAGES.map((s, i) => {
+          const cls =
+            greeting.status === 'error' && i === idx
+              ? 'error'
+              : i === idx && isRunning
+                ? 'current'
+                : i < idx
+                  ? 'passed'
+                  : ''
+          return `<div class="ab-g-cell ${cls}"><span class="num">${String(i + 1).padStart(2, '0')}</span>${s.label}</div>`
+        }).join('')}
+      </div>
+    </div>
+  `
+}
+
 function renderRows() {
   if (!rowsEl) return
   const list = sortedAgents()
   if (!list.length) {
-    rowsEl.innerHTML = '<div class="ab-empty">暂无 Agent 活动 · 开始批量回复后将实时显示每个会话的进度</div>'
+    rowsEl.innerHTML = '<div class="ab-empty">暂无会话 Agent · 开始批量回复后将实时显示每个会话的进度</div>'
   } else {
     rowsEl.innerHTML = list
       .map((a) => {
@@ -443,7 +687,6 @@ function renderRows() {
       })
       .join('')
   }
-  renderHeaderStats()
 }
 
 function renderTimers() {
@@ -454,20 +697,13 @@ function renderTimers() {
     const t = row.querySelector('.ab-timer')
     if (t) t.textContent = elapsedText(a)
   })
-  renderHeaderStats()
-}
-
-function renderHeaderStats() {
-  if (!headerStatsEl) return
-  const running = [...agents.values()].filter((a) => a.status === 'running').length
-  headerStatsEl.textContent = `${running} 个运行中 · ${agents.size} 个会话`
 }
 
 function renderSystem() {
   if (!systemEl) return
   systemEl.innerHTML = `
     <span class="ab-stat ${system.mqttOk ? 'ok' : 'bad'}"><i class="ab-dot"></i>MQTT <b>${esc(system.mqtt)}</b></span>
-    <span class="ab-stat ${system.running ? 'ok' : ''}"><i class="ab-dot"></i>引擎 <b>${system.running ? '运行中' : '已停止'}</b></span>
+    <span class="ab-stat ${system.running ? 'ok' : ''}"><i class="ab-dot"></i>回复引擎 <b>${system.running ? '运行中' : '已停止'}</b></span>
     <span class="ab-stat"><i class="ab-dot"></i>处理栈 <b>${system.queue}</b></span>
     <span class="ab-stat"><i class="ab-dot"></i>积压 <b>${system.pending}</b></span>
     <span class="ab-stat"><i class="ab-dot"></i>剩余未回 <b>${system.remaining}</b></span>
@@ -476,10 +712,18 @@ function renderSystem() {
   `
   const live = host?.shadowRoot?.getElementById('ab-live')
   if (live) {
-    live.className = system.running ? 'ab-live' : 'ab-live off'
+    const on = system.running || greeting.status === 'running'
+    live.className = on ? 'ab-live' : 'ab-live off'
     const txt = live.querySelector('.txt')
-    if (txt) txt.textContent = system.running ? '实时' : '待机'
+    if (txt) txt.textContent = on ? '实时' : '待机'
   }
+  renderTabs()
+}
+
+const AGENT_TAG: Record<BoardEvent['agent'], string> = {
+  greeting: '打招呼',
+  reply: '自动回复',
+  system: '系统',
 }
 
 function renderEvents() {
@@ -493,6 +737,7 @@ function renderEvents() {
     .map(
       (e) => `<div class="ab-event ${e.level}">
         <span class="t">${esc(e.time)}</span>
+        <span class="who">[${AGENT_TAG[e.agent]}]</span>
         <div class="body">
           <div class="m">${esc(e.text)}</div>
           ${e.detail ? `<div class="ab-detail">${esc(e.detail)}</div>` : ''}
@@ -501,6 +746,18 @@ function renderEvents() {
     )
     .join('')
   eventsEl.scrollTop = eventsEl.scrollHeight
+}
+
+function setTab(tab: 'greeting' | 'reply') {
+  activeTab = tab
+  if (!host) return
+  const g = host.shadowRoot?.getElementById('ab-greeting-body')
+  const r = host.shadowRoot?.getElementById('ab-reply-body')
+  if (g) g.style.display = tab === 'greeting' ? 'block' : 'none'
+  if (r) r.style.display = tab === 'reply' ? 'block' : 'none'
+  renderTabs()
+  if (tab === 'greeting') renderGreeting()
+  else renderRows()
 }
 
 function ensureHost() {
@@ -520,7 +777,7 @@ function ensureHost() {
     <div class="ab-head">
       <div class="ab-title">
         <strong>Agent 实时看板</strong>
-        <span class="ab-sub" id="ab-header-stats"></span>
+        <span class="ab-sub">打招呼 · 自动回复 独立运行</span>
       </div>
       <div class="ab-head-right">
         <span class="ab-live off" id="ab-live"><i class="dot"></i><span class="txt">待机</span></span>
@@ -529,22 +786,33 @@ function ensureHost() {
         <button type="button" class="ab-chip" id="ab-close">收起</button>
       </div>
     </div>
+    <div class="ab-tabs" id="ab-tabs"></div>
     <div class="ab-system" id="ab-system"></div>
-    <div class="ab-phases">
-      <span>会话 / 状态</span>
-      ${STAGES.map((s) => `<span class="ab-phase" data-stage="${s.key}">${s.label}</span>`).join('')}
+    <div id="ab-greeting-body"><div id="ab-greeting"></div></div>
+    <div id="ab-reply-body" style="display:none">
+      <div class="ab-phases">
+        <span>会话 / 状态</span>
+        ${REPLY_STAGES.map((s) => `<span class="ab-phase" data-stage="${s.key}">${s.label}</span>`).join('')}
+      </div>
+      <div class="ab-rows" id="ab-rows"></div>
     </div>
-    <div class="ab-rows" id="ab-rows"></div>
     <div class="ab-feed-wrap">
-      <div class="ab-feed-head"><span>实时事件流</span><span id="ab-event-count"></span></div>
+      <div class="ab-feed-head"><span>实时事件流（两条 Agent 独立）</span><span id="ab-event-count"></span></div>
       <div class="ab-events" id="ab-events"></div>
     </div>
   `
   shadow.append(style, root)
+  greetingBodyEl = shadow.getElementById('ab-greeting')
+  replyBodyEl = shadow.getElementById('ab-reply-body')
   rowsEl = shadow.getElementById('ab-rows')
   eventsEl = shadow.getElementById('ab-events')
   systemEl = shadow.getElementById('ab-system')
-  headerStatsEl = shadow.getElementById('ab-header-stats')
+  tabsEl = shadow.getElementById('ab-tabs')
+  tabsEl?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement)?.closest('button[data-tab]') as HTMLElement | null
+    const tab = btn?.dataset.tab as 'greeting' | 'reply' | undefined
+    if (tab) setTab(tab)
+  })
   shadow.getElementById('ab-close')?.addEventListener('click', () => agentBoardToggle(false))
   shadow.getElementById('ab-debug')?.addEventListener('click', () => toggleDebugMode())
   shadow.getElementById('ab-export')?.addEventListener('click', () => {
@@ -559,9 +827,12 @@ function ensureHost() {
   ;(document.body || document.documentElement).appendChild(el)
   host = el
   syncDebugButton()
+  renderTabs()
+  renderGreeting()
   renderRows()
   renderSystem()
   renderEvents()
+  setTab(activeTab)
   if (!tickTimer) tickTimer = setInterval(renderTimers, 1000)
 }
 
@@ -571,9 +842,11 @@ export function agentBoardToggle(force?: boolean) {
   if (next) {
     ensureHost()
     if (host) host.style.display = 'block'
+    renderGreeting()
     renderRows()
     renderSystem()
     renderEvents()
+    setTab(activeTab)
   } else if (host) {
     host.style.display = 'none'
   }
@@ -601,8 +874,9 @@ export function agentBoardExportLogs(extra?: Record<string, unknown>): string {
     {
       exportedAt: new Date().toISOString(),
       debugMode,
+      greetingAgent: greeting,
       system,
-      agents: sortedAgents(),
+      replyAgents: sortedAgents(),
       events,
       ...extra,
     },

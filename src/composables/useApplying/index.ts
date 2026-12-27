@@ -1,5 +1,9 @@
 import { shallowRef, ref, reactive } from 'vue'
 
+import {
+  greetingAgentSet,
+  greetingTaskStage,
+} from '@/entrypoints/boss/agentBoard'
 import { createFeishuSync, feishuJobRow } from '@/utils/feishuSync'
 
 import type { HelperContext } from '../useHelper'
@@ -308,6 +312,16 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     helper.jobMaps.set(key, data)
     helper.currentJob.value = key
     helper.statistics.todayData.value.total++
+    greetingAgentSet({
+      jobName: data.jobData.jobName || data.jobData.positionName || '',
+      company: [data.jobData.brand?.name, data.jobData.salary, data.jobData.city]
+        .filter(Boolean)
+        .join(' · '),
+      current: index + 1,
+      total: helper.jobList.value.length,
+      success: helper.statistics.todayData.value.success,
+      limit: helper.conf.formData.deliveryLimit.value,
+    })
     const log = logger.withContext({ id: 'workflow-execute', job_key: key })
     const completed = new Set<string>()
     const visiting = new Set<string>()
@@ -335,6 +349,10 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
       const handler = resolvedHandlers.get(t.id)
       if (handler) {
         usedTasks.add(t.id)
+        greetingAgentSet({
+          stage: greetingTaskStage(t.id),
+          action: `${t.label || t.id}${t.stateMsg ? ` · ${t.stateMsg}` : ''}`,
+        })
         helper.jobResultMaps.set(key, {
           status: delivered ? 'success' : (t.state ?? 'running'),
           msg: t.stateMsg ?? '运行中',
@@ -372,6 +390,11 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
               !res.isSkip
             ) {
               delivered = true
+              greetingAgentSet({
+                stage: 'done',
+                action: '投递成功',
+                success: helper.statistics.todayData.value.success,
+              })
               helper.jobResultMaps.set(key, { status: 'success', msg: '投递成功' })
               await saveJobResult(key, { status: 'success', msg: '投递成功' })
               drafts.delete(key)
@@ -473,6 +496,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     busy.value = true
     status.value = 'running'
     errorMessage.value = null
+    greetingAgentSet({ status: 'running', error: undefined, action: '启动工作流' })
     usedTasks.clear()
     void feishuSync.flush()
     try {
@@ -483,6 +507,12 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
     } catch (e) {
       status.value = 'error'
       errorMessage.value = e instanceof Error ? e.message : String(e)
+      greetingAgentSet({
+        status: 'error',
+        stage: 'done',
+        action: '工作流异常',
+        error: errorMessage.value,
+      })
       logger.error('工作流执行失败', e)
       return false
     } finally {
@@ -501,6 +531,12 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
       }
       void feishuSync.flush()
       if (status.value === 'running') status.value = 'pending'
+      const finalStatus: string = status.value
+      greetingAgentSet({
+        status:
+          finalStatus === 'stop' ? 'stop' : finalStatus === 'error' ? 'error' : 'pending',
+        action: finalStatus === 'stop' ? '已停止' : '待机',
+      })
       busy.value = false
     }
   }
@@ -511,6 +547,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
   const executeAll = (rawDataMap: Map<string, T>, mode: WorkflowMode = 'auto') =>
     withRun(async () => {
       lastMode.value = mode
+      greetingAgentSet({ mode })
       if (mode === 'generate' && !helper.conf.formData.aiGreeting.enable)
         throw new Error('仅生成需要先启用并配置 AI 招呼语')
       if (mode === 'delivery') {
@@ -540,7 +577,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
         repeatedJobs = hasNewJobs ? 0 : repeatedJobs + jobs.length
         for (const job of jobs) seenJobs.add(job.key)
         if (repeatedJobs >= 50) {
-          log.warn('连续遇到至少 50 个重复岗位且没有新岗位，停止翻页')
+          logger.warn('连续遇到至少 50 个重复岗位且没有新岗位，停止翻页')
           break
         }
         for (const [index, jobData] of jobs.entries()) {
@@ -586,6 +623,7 @@ export async function useDeliveryWorkflow<C extends HelperContext<C, T, S>, T, S
   const stop = () => {
     if (busy.value) {
       status.value = 'stop'
+      greetingAgentSet({ status: 'stop', action: '已停止' })
       notifyStop()
     }
     void feishuSync.flush()
