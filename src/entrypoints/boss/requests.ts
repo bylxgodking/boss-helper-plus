@@ -412,71 +412,26 @@ export async function sendResumeToBoss(data: {
   if (res.code !== 0) throw new Error(`发送简历失败:${res.message ?? res.code}`)
 }
 
-/**
- * 同意 HR 的附件简历索要并发送指定简历（type=4）。
- * 触发条件：MQTT 收到 body.type===7 且文本含「我想要一份您的附件简历，您是否同意」。
- * 真实流程：1) POST exchange/testAccept 前置探测（mid&type=4&securityId）
- *           2) POST exchange/accept 同意并发送（securityId&type=4&mid&scene=&encryptResumeId）
- */
-export async function acceptResumeRequest(data: {
-  securityId: string
-  mid: string
-  encryptResumeId: string
-}): Promise<void> {
-  const token = window?.Cookie.get('bst')
-  if (!token) throw new Error('没有获取到token，无法发送简历')
-  const common = {
-    method: 'POST' as const,
-    headers: resumeExchangeHeaders(token),
-    credentials: 'include' as const,
-    signal: AbortSignal.timeout(10_000),
-  }
-
-  // 前置探测：尽力而为，不因探测失败阻断真正同意
-  try {
-    const testBody = new URLSearchParams({
-      mid: data.mid,
-      type: '4',
-      securityId: data.securityId,
-    })
-    await fetch('https://www.zhipin.com/wapi/zpchat/exchange/testAccept', {
-      ...common,
-      body: testBody.toString(),
-    }).then((r) => r.json())
-  } catch (e) {
-    logger.warn('同意简历前置探测失败，继续尝试同意', e)
-  }
-
-  const body = new URLSearchParams({
-    securityId: data.securityId,
-    type: '4',
-    mid: data.mid,
-    scene: '',
-    encryptResumeId: data.encryptResumeId,
-  })
-  const res: { code: number; message?: string } = await fetch(
-    'https://www.zhipin.com/wapi/zpchat/exchange/accept',
-    { ...common, body: body.toString() },
-  ).then((r) => r.json())
-  if (res.code !== 0) throw new Error(`发送简历失败:${res.message ?? res.code}`)
-}
-
 /** exchange/accept 的 type：1=交换联系方式（电话），2=交换微信，4=同意附件简历 */
+export type ExchangeAcceptType = 1 | 2 | 4
+/** @deprecated 保留别名兼容旧调用 */
 export type ContactExchangeType = 1 | 2
 
 /**
- * 同意 HR 发起的「交换联系方式 / 交换微信」系统卡片（body.type===7）。
- * 1) POST exchange/testAccept 前置探测（mid&type=1|2&securityId）
- * 2) POST exchange/accept 同意（securityId&type=1|2&mid&scene=&friendSource=0）
- * 与 type=4 简历同意共用请求头，同意后由 BOSS 平台自动交换联系方式。
+ * 同意 BOSS 交换类系统卡片（body.type===7），按真实抓包对齐：
+ * 1) POST exchange/testAccept 前置探测（mid&type&securityId）
+ * 2) POST exchange/accept 同意（securityId&type&mid&scene=，type=4 另带 encryptResumeId）
+ *
+ * type=1 交换联系方式 / type=2 交换微信 / type=4 同意附件简历。
  */
-export async function acceptContactExchange(data: {
+export async function acceptExchangeCard(data: {
   securityId: string
   mid: string
-  type: ContactExchangeType
+  type: ExchangeAcceptType
+  encryptResumeId?: string
 }): Promise<void> {
   const token = window?.Cookie.get('bst')
-  if (!token) throw new Error('没有获取到token，无法同意交换联系方式')
+  if (!token) throw new Error('没有获取到token，无法同意交换请求')
   const common = {
     method: 'POST' as const,
     headers: resumeExchangeHeaders(token),
@@ -496,7 +451,7 @@ export async function acceptContactExchange(data: {
       body: testBody.toString(),
     }).then((r) => r.json())
   } catch (e) {
-    logger.warn('同意交换联系方式前置探测失败，继续尝试同意', e)
+    logger.warn('同意交换卡片前置探测失败，继续尝试同意', e)
   }
 
   const body = new URLSearchParams({
@@ -504,13 +459,58 @@ export async function acceptContactExchange(data: {
     type: String(data.type),
     mid: data.mid,
     scene: '',
-    friendSource: '0',
   })
+  if (data.type === 4 && data.encryptResumeId) body.set('encryptResumeId', data.encryptResumeId)
   const res: { code: number; message?: string } = await fetch(
     'https://www.zhipin.com/wapi/zpchat/exchange/accept',
     { ...common, body: body.toString() },
   ).then((r) => r.json())
-  if (res.code !== 0) throw new Error(`同意交换联系方式失败:${res.message ?? res.code}`)
+  if (res.code !== 0) throw new Error(`同意交换请求失败:${res.message ?? res.code}`)
+}
+
+/** 同意 HR 的附件简历索要并发送指定简历（type=4） */
+export async function acceptResumeRequest(data: {
+  securityId: string
+  mid: string
+  encryptResumeId: string
+}): Promise<void> {
+  await acceptExchangeCard({ ...data, type: 4 })
+}
+
+/** 同意 HR 发起的「交换联系方式 / 交换微信」系统卡片（type=1|2） */
+export async function acceptContactExchange(data: {
+  securityId: string
+  mid: string
+  type: ContactExchangeType
+}): Promise<void> {
+  await acceptExchangeCard(data)
+}
+
+/**
+ * 同意 HR 发来的「您是否接受此工作地点?」卡片（body.type===7，body.dialog.type===17）。
+ * 真实抓包：POST /wapi/zpchat/message/acceptSendJobLocation，body=toUserId(<HR uid>)&messageId(<卡片 mid>)。
+ */
+export async function acceptJobLocation(data: {
+  toUserId: number | string
+  messageId: string
+}): Promise<void> {
+  const token = window?.Cookie.get('bst')
+  if (!token) throw new Error('没有获取到token，无法同意工作地点')
+  const body = new URLSearchParams({
+    toUserId: String(data.toUserId),
+    messageId: data.messageId,
+  })
+  const res: { code: number; message?: string } = await fetch(
+    'https://www.zhipin.com/wapi/zpchat/message/acceptSendJobLocation',
+    {
+      method: 'POST',
+      headers: resumeExchangeHeaders(token),
+      credentials: 'include',
+      signal: AbortSignal.timeout(10_000),
+      body: body.toString(),
+    },
+  ).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`同意工作地点失败:${res.message ?? res.code}`)
 }
 
 export interface BossGeekFriend {
@@ -612,18 +612,32 @@ export interface BossChatHistoryMessage {
   received?: boolean
   from?: { uid?: number; name?: string }
   to?: { uid?: number }
-  body?: { type?: number; text?: string }
+  body?: {
+    type?: number
+    text?: string
+    dialog?: {
+      type?: number
+      title?: string
+      text?: string
+      operated?: boolean
+      buttons?: Array<{ text?: string; url?: string; templateId?: number }>
+    }
+  }
   securityId?: string
+  bizType?: number
+  pushText?: string
 }
 
-/** 拉取单个会话的历史消息（按 mid 升序，旧->新） */
+/** 拉取单个会话的历史消息（按 mid 升序，旧->新；支持分页与 maxMsgId 游标） */
 export async function getChatHistory(
   bossId: string,
   count = 30,
+  page = 1,
+  maxMsgId = 0,
 ): Promise<BossChatHistoryMessage[]> {
   const url =
     `https://www.zhipin.com/wapi/zpchat/geek/historyMsg?bossId=${encodeURIComponent(bossId)}` +
-    `&maxMsgId=0&c=${count}&page=1&src=0`
+    `&maxMsgId=${maxMsgId}&c=${count}&page=${page}&src=0`
   const res: {
     code: number
     message?: string

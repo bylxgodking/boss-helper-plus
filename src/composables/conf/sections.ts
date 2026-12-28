@@ -175,9 +175,9 @@ export function useConfigSections() {
             {
               type: 'alert',
               id: 'resume-config-alert',
-              title: '在 BOSS 网页登录后，从附件简历中选择一份；HR 索要简历时自动发送',
+              title: '选择一份附件简历后，开启「自动同意 BOSS 系统卡片」即可自动同意各类请求',
               description:
-                '仅响应 BOSS 聊天中的「我想要一份您的附件简历，您是否同意」请求，不会主动向 HR 发送简历。',
+                '自动同意请求简历、交换联系方式、交换微信、接受工作地点卡片，不经过大模型；请求简历卡片会发送所选附件简历。',
               color: 'success',
               showIcon: true,
             },

@@ -60,7 +60,8 @@ onMounted(() => {
 
 <template>
   <div class="flex flex-col gap-3 w-full">
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 flex-wrap">
+      <UCheckbox v-model="conf.formData.autoAcceptCards.enable" label="自动同意 BOSS 系统卡片" />
       <UCheckbox v-model="conf.formData.resume.enable" label="启用自动发送简历" />
       <UButton
         label="刷新简历列表"
@@ -72,6 +73,11 @@ onMounted(() => {
         @click="refresh"
       />
     </div>
+    <p class="text-xs text-muted">
+      「自动同意 BOSS
+      系统卡片」开启后，收到请求简历、交换联系方式、交换微信、接受工作地点卡片时直接同意，
+      无需大模型判断；请求简历卡片会发送下方选中的附件简历（未选则自动用第一份）。
+    </p>
     <div v-if="resumes.length" class="flex flex-col gap-2">
       <UButton
         v-for="item in resumes"

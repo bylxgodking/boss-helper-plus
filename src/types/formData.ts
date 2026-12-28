@@ -60,6 +60,10 @@ export interface FormData {
     resumeId: string
     resumeName: string
   }
+  /** 自动同意 BOSS 系统卡片（请求简历/交换联系方式/交换微信/接受工作地点），不经过大模型 */
+  autoAcceptCards: {
+    enable: boolean
+  }
   amap: {
     key: string
     origins: string

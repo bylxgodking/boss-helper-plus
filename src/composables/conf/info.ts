@@ -246,6 +246,9 @@ export const defaultFormData: FormData = {
     resumeId: '',
     resumeName: '',
   },
+  autoAcceptCards: {
+    enable: true,
+  },
   amap: {
     key: '',
     origins: '',

@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { counter } from '@/message'
 import { delay } from '@/utils'
 import { parseGptJson } from '@/utils/ai'
+import { logger } from '@/utils/logger'
 
 import {
   agentBoardDumpDiagnostics,
@@ -26,19 +27,21 @@ import {
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
 import {
-  acceptContactExchange,
-  acceptResumeRequest,
+  acceptExchangeCard,
+  acceptJobLocation,
   getBossData,
   getChatHistory,
   getGeekChatFriendIds,
   getGeekChatInbox,
   getGeekFriendList,
   getJobDetail,
+  getResumeList,
   sendResumeToBoss,
 } from './requests'
-import type { BossGeekFriend, ContactExchangeType } from './requests'
+import type { BossChatHistoryMessage, BossGeekFriend, ExchangeAcceptType } from './requests'
 
 const PROCESSED_MIDS_KEY = 'local:ai-reply-mids-v2'
+const ACCEPTED_CARDS_KEY = 'local:auto-accepted-cards'
 const RUNNING_KEY = 'local:auto-reply-running'
 const PENDING_KEY = 'local:auto-reply-pending'
 const MAX_PROCESSED_MIDS = 1200
@@ -103,6 +106,23 @@ interface IncomingMsg {
   bodyType: number
   text: string
   securityId: string
+  /** body.type===7 卡片的 dialog.type（1=交换微信，11=交换联系方式，17=接受工作地点等） */
+  dialogType?: number
+  /** dialog.operated：true 表示用户已同意/拒绝过该卡片，补扫时应跳过 */
+  dialogOperated?: boolean
+  /** 消息级 pushText，作为 dialog 文案缺失时的兜底 */
+  pushText?: string
+}
+
+/** 需要自动同意的 BOSS 系统卡片 */
+type AcceptableCard = {
+  kind: 'exchange' | 'location'
+  type?: ExchangeAcceptType
+  mid: string
+  fromUid: number
+  securityId: string
+  label: string
+  dialogOperated?: boolean
 }
 
 interface TurnTask {
@@ -118,9 +138,15 @@ interface TurnTask {
 const running = ref(false)
 const pending = ref<IncomingMsg[]>([])
 
+/** body.type===7 卡片的真实文案在 body.dialog.text / body.dialog.title 里；普通文本在 body.text */
 function msgText(body: any): string {
   if (!body) return ''
-  if (typeof body.text === 'string') return body.text.trim()
+  if (typeof body.text === 'string' && body.text.trim()) return body.text.trim()
+  const d = body.dialog
+  if (d && typeof d === 'object') {
+    if (typeof d.text === 'string' && d.text.trim()) return d.text.trim()
+    if (typeof d.title === 'string' && d.title.trim()) return d.title.trim()
+  }
   return ''
 }
 
@@ -128,6 +154,7 @@ function toIncomingMsg(raw: any): IncomingMsg | null {
   const mid = String(raw?.mid ?? '')
   const fromUid = Number(raw?.from?.uid ?? 0)
   if (!mid || !fromUid) return null
+  const dialog = raw?.body?.dialog
   return {
     mid,
     fromUid,
@@ -135,38 +162,52 @@ function toIncomingMsg(raw: any): IncomingMsg | null {
     bodyType: Number(raw?.body?.type ?? 0),
     text: msgText(raw?.body),
     securityId: String(raw?.securityId ?? ''),
+    dialogType: dialog?.type !== undefined ? Number(dialog.type) : undefined,
+    dialogOperated: dialog?.operated !== undefined ? Boolean(dialog.operated) : undefined,
+    pushText: typeof raw?.pushText === 'string' ? raw.pushText : undefined,
   }
 }
 
-/** 是否 HR 索要附件简历（body.type===7 还包含换微信/换电话，必须按文本区分） */
-function isResumeRequest(msg: IncomingMsg): boolean {
-  return (
-    msg.bodyType === 7 &&
-    msg.text.length > 0 &&
-    (msg.text.includes('我想要一份您的附件简历') ||
-      msg.text.includes('附件简历，您是否同意') ||
-      msg.text.includes('发送一份简历'))
-  )
-}
-
-/** HR 发起「交换联系方式 / 交换微信」系统卡片时，返回对应的 exchange/accept type；否则 null */
-function contactExchangeType(msg: IncomingMsg): ContactExchangeType | null {
-  if (msg.bodyType !== 7 || !msg.text) return null
-  if (msg.text.includes('交换微信') || msg.text.includes('微信号')) return 2
+/** 识别 HR 发来的、需要自动同意的系统卡片（body.type===7） */
+function detectAcceptableCard(msg: IncomingMsg): AcceptableCard | null {
+  if (msg.bodyType !== 7) return null
+  const text = `${msg.text} ${msg.pushText ?? ''}`.trim()
+  // 工作地点：dialog.title=「您是否接受此工作地点?」，也可能在 pushText 中
+  const base = {
+    mid: msg.mid,
+    fromUid: msg.fromUid,
+    securityId: msg.securityId,
+    dialogOperated: msg.dialogOperated,
+  }
+  if (text.includes('是否接受此工作地点') || msg.dialogType === 17) {
+    return { ...base, kind: 'location', label: '接受工作地点' }
+  }
+  // 交换微信：body.dialog.text=「我想要和您交换微信，您是否同意」
+  if (text.includes('交换微信') || text.includes('我想要和您交换微信')) {
+    return { ...base, kind: 'exchange', type: 2 as const, label: '交换微信' }
+  }
+  // 交换联系方式：body.dialog.text=「我想要和您交换联系方式，您是否同意」
   if (
-    msg.text.includes('交换联系方式') ||
-    msg.text.includes('电话号码，您是否同意') ||
-    msg.text.includes('手机号，您是否同意') ||
-    msg.text.includes('联系方式，您是否同意')
+    text.includes('交换联系方式') ||
+    text.includes('电话号码，您是否同意') ||
+    text.includes('手机号，您是否同意')
   ) {
-    return 1
+    return { ...base, kind: 'exchange', type: 1 as const, label: '交换联系方式' }
+  }
+  // 请求附件简历：body.dialog.text=「我想要一份您的附件简历，您是否同意」
+  if (
+    text.includes('我想要一份您的附件简历') ||
+    text.includes('附件简历，您是否同意') ||
+    text.includes('发送一份简历')
+  ) {
+    return { ...base, kind: 'exchange', type: 4 as const, label: '请求附件简历' }
   }
   return null
 }
 
-/** 是否 HR 发起交换联系方式/交换微信的系统卡片 */
-function isContactExchangeRequest(msg: IncomingMsg): boolean {
-  return contactExchangeType(msg) !== null
+/** 是否 HR 发来的可自动同意卡片 */
+function isAcceptableCard(msg: IncomingMsg): boolean {
+  return detectAcceptableCard(msg) !== null
 }
 
 /** 仅处理人工文本消息；过滤系统通知、交换卡片、约面卡片等 */
@@ -373,6 +414,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   ;(geek as any)[ATTACHED_FLAG] = true
 
   const processed = new Set<string>()
+  const acceptedCardMids = new Set<string>() // 已同意过的系统卡片 mid，补扫时避免重复同意
   const seenMids = new Set<string>() // 已入缓冲/积压/正在处理的消息，防止重复
   const friends = new Map<number, BossGeekFriend>()
   const turnBuffers = new Map<number, IncomingMsg[]>() // 按 HR 合并连续消息
@@ -391,6 +433,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let processorGen = 0
   let processing: Promise<void> = Promise.resolve()
   let scanning = false
+  let scanningCards = false
   let init: Promise<void>
   let repliedToday = 0
   let statsDate = ''
@@ -729,10 +772,95 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   setContactResolver(describeContact)
   mountAutoReplyLogPanel()
 
+  /** 慢速扫描全部会话历史，补同意所有未处理过的系统卡片（请求简历/联系方式/微信/工作地点） */
+  async function scanUnacceptedCards() {
+    if (scanningCards) return
+    await init
+    scanningCards = true
+    refreshAutoReplyToolbar()
+    pushAutoReplyLog('info', 'batch', '开始补扫历史未同意卡片（较慢，避免触发风控）')
+    let conversations = 0
+    let accepted = 0
+    let skipped = 0
+    let failed = 0
+    try {
+      const friendIds = await getGeekChatFriendIds()
+      const allFriends: BossGeekFriend[] = []
+      for (let i = 0; i < friendIds.length; i += 150) {
+        try {
+          allFriends.push(...(await getGeekFriendList(friendIds.slice(i, i + 150))))
+        } catch (e) {
+          pushAutoReplyLog('warn', 'batch', '补扫时批量获取联系人失败', { error: String(e) })
+        }
+      }
+      pushAutoReplyLog('info', 'batch', `补扫共 ${allFriends.length} 个会话`)
+      for (const friend of allFriends) {
+        if (!friend.encryptBossId) continue
+        const uid = Number(friend.uid)
+        conversations++
+        try {
+          // 用 maxMsgId 游标分页拉全量历史，翻到不足一页为止（最多 10 页）
+          const allHistory: BossChatHistoryMessage[] = []
+          let cursor = 0
+          for (let page = 0; page < 10; page++) {
+            const batch = await getChatHistory(friend.encryptBossId, 100, 1, cursor)
+            allHistory.push(...batch)
+            if (batch.length < 100) break
+            cursor = batch.reduce((min, m) => Math.min(min, Number(m?.mid ?? 0)), Infinity)
+            if (!Number.isFinite(cursor) || cursor <= 0) break
+            await delay(250)
+          }
+          const sorted = [...allHistory].sort((a, b) => Number(a?.mid ?? 0) - Number(b?.mid ?? 0))
+          for (const raw of sorted) {
+            const msg = toIncomingMsg(raw)
+            if (!msg) continue
+            const card = detectAcceptableCard(msg)
+            if (!card) continue
+            // 已同意/拒绝过的卡片、或本插件已处理过的 mid，直接跳过
+            if (card.dialogOperated || acceptedCardMids.has(card.mid) || processed.has(card.mid)) {
+              skipped++
+              continue
+            }
+            const ok = await handleAcceptableCard(
+              { ...card, securityId: card.securityId || friend.securityId || '' },
+              uid || card.fromUid,
+              friend,
+            )
+            if (ok) accepted++
+            else failed++
+            // 卡片间加间隔，避免短时间密集请求触发风控
+            await delay(600 + Math.floor(Math.random() * 500))
+          }
+        } catch (e) {
+          failed++
+          pushAutoReplyLog('warn', 'batch', '补扫会话历史失败', {
+            uid,
+            company: friend.brandName,
+            error: String(e),
+          })
+        }
+        // 会话间放慢节奏
+        await delay(400 + Math.floor(Math.random() * 400))
+      }
+      pushAutoReplyLog(
+        'info',
+        'batch',
+        `补扫完成：${conversations} 个会话，同意 ${accepted} 张卡片，跳过 ${skipped} 张，失败 ${failed} 次`,
+        { conversations, accepted, skipped, failed },
+      )
+    } catch (e) {
+      pushAutoReplyLog('error', 'batch', '补扫历史卡片异常', { error: String(e) })
+    } finally {
+      scanningCards = false
+      refreshAutoReplyToolbar()
+    }
+  }
+
   registerAutoReplyToolbar(
     () => ({
       running: running.value,
       pending: pending.value.length,
+      scanningCards,
       active: activeTask
         ? {
             uid: activeTask.uid,
@@ -745,6 +873,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     () => {
       if (running.value) stop()
       else void start()
+    },
+    () => {
+      void scanUnacceptedCards()
     },
   )
 
@@ -810,6 +941,23 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     } catch (e) {
       pushAutoReplyLog('warn', 'init', '读取已处理消息失败', e)
     }
+    try {
+      const stored = await counter.storageGet<string[]>(ACCEPTED_CARDS_KEY, [])
+      if (Array.isArray(stored)) stored.forEach((mid) => acceptedCardMids.add(mid))
+    } catch (e) {
+      pushAutoReplyLog('warn', 'init', '读取已同意卡片失败', e)
+    }
+  }
+
+  let acceptedCardPersistTimer: ReturnType<typeof setTimeout> | undefined
+  function markAcceptedCards() {
+    if (acceptedCardPersistTimer) clearTimeout(acceptedCardPersistTimer)
+    acceptedCardPersistTimer = setTimeout(() => {
+      const list = [...acceptedCardMids].slice(-MAX_PROCESSED_MIDS)
+      void counter.storageSet(ACCEPTED_CARDS_KEY, list).catch((e) => {
+        pushAutoReplyLog('warn', 'skip', '保存已同意卡片失败', e)
+      })
+    }, 800)
   }
 
   async function markProcessed(mids: string[]) {
@@ -964,6 +1112,105 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     return hrTexts.some((t) => tailTexts.some((ht) => ht === t || ht.includes(t) || t.includes(ht)))
   }
 
+  /** 解析请求简历卡片应使用的附件简历：优先配置，否则实时读取第一份 */
+  async function resolveAttachResume(): Promise<{ id: string; name: string } | null> {
+    const conf = ctx.conf.formData
+    if (conf.resume?.resumeId) {
+      return { id: conf.resume.resumeId, name: conf.resume.resumeName || '' }
+    }
+    try {
+      const list = await getResumeList()
+      if (list[0]?.resumeId) {
+        return { id: list[0].resumeId, name: list[0].showName || list[0].fileName || '' }
+      }
+    } catch (e) {
+      logger.warn('自动同意简历卡片时获取附件简历列表失败', e)
+    }
+    return null
+  }
+
+  /** 同意一张 BOSS 系统卡片（请求简历 / 交换联系方式 / 交换微信 / 接受工作地点） */
+  async function handleAcceptableCard(
+    card: AcceptableCard,
+    uid: number,
+    friend?: BossGeekFriend,
+  ): Promise<boolean> {
+    if (acceptedCardMids.has(card.mid) || card.dialogOperated) {
+      pushAutoReplyLog('info', 'skip', `卡片已处理，跳过：${card.label}`, {
+        mid: card.mid,
+        uid,
+      })
+      return true
+    }
+    const conf = ctx.conf.formData
+    if (conf.autoAcceptCards?.enable === false) {
+      pushAutoReplyLog('info', 'skip', `自动同意卡片未启用，跳过：${card.label}`, {
+        mid: card.mid,
+        uid,
+      })
+      return false
+    }
+    const base = {
+      mid: card.mid,
+      uid,
+      company: friend?.brandName,
+      hrName: friend?.name,
+      jobTitle: jobInfoByUid.get(uid)?.title,
+    }
+    try {
+      if (card.kind === 'location') {
+        await acceptJobLocation({ toUserId: card.fromUid, messageId: card.mid })
+      } else if (card.type) {
+        const securityId = card.securityId || friend?.securityId || ''
+        if (!securityId) {
+          pushAutoReplyLog('warn', 'contact', `${card.label}缺少 securityId，跳过`, base)
+          return false
+        }
+        let encryptResumeId: string | undefined
+        let resumeName = ''
+        if (card.type === 4) {
+          const picked = await resolveAttachResume()
+          if (!picked) {
+            pushAutoReplyLog('warn', 'resume', 'HR 请求附件简历，但未找到可发送的附件简历', base)
+            return false
+          }
+          encryptResumeId = picked.id
+          resumeName = picked.name
+        }
+        await acceptExchangeCard({
+          securityId,
+          mid: card.mid,
+          type: card.type,
+          encryptResumeId,
+        })
+        if (card.type === 4) {
+          pushAutoReplyLog('info', 'resume', `已同意并发送附件简历：${resumeName || '附件简历'}`, {
+            ...base,
+            resumeId: encryptResumeId,
+          })
+          pushResumeSentRecord({
+            uid,
+            company: friend?.brandName,
+            hrName: friend?.name,
+            jobTitle: jobInfoByUid.get(uid)?.title,
+            resumeName: resumeName || '附件简历',
+            mode: '卡片同意',
+            mid: card.mid,
+          })
+        }
+      }
+      acceptedCardMids.add(card.mid)
+      markAcceptedCards()
+      if (card.kind === 'location' || card.type !== 4) {
+        pushAutoReplyLog('info', 'contact', `已同意${card.label}`, base)
+      }
+      return true
+    } catch (e) {
+      pushAutoReplyLog('error', 'contact', `同意${card.label}失败`, { ...base, error: String(e) })
+      return false
+    }
+  }
+
   /** 处理同一 HR 的一次对话（多条连续消息合并为一次回复决策） */
   async function handleTurn(uid: number, rawMsgs: IncomingMsg[]): Promise<boolean> {
     const conf = ctx.conf.formData
@@ -1010,81 +1257,15 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       }
     }
 
-    // 1) HR 索要简历：同意并发送用户所选附件简历（同一对话只处理一次）
-    const resumeMsg = msgs.find(isResumeRequest)
-    if (resumeMsg) {
-      if (!conf.resume.enable || !conf.resume.resumeId) {
-        pushAutoReplyLog('warn', 'skip', 'HR 索要附件简历，但未启用自动发简历或未选择简历', {
-          mid: resumeMsg.mid,
-          resumeEnable: conf.resume.enable,
-          resumeId: conf.resume.resumeId,
-        })
-      } else if (!securityId) {
-        pushAutoReplyLog('warn', 'skip', 'HR 索要附件简历，但缺少 securityId，跳过', {
-          mid: resumeMsg.mid,
+    // 1) 自动同意 BOSS 系统卡片（请求简历 / 交换联系方式 / 交换微信 / 接受工作地点），不经过大模型
+    for (const msg of msgs) {
+      const card = detectAcceptableCard(msg)
+      if (card)
+        await handleAcceptableCard(
+          { ...card, securityId: card.securityId || securityId },
           uid,
-        })
-      } else {
-        try {
-          await acceptResumeRequest({
-            securityId,
-            mid: resumeMsg.mid,
-            encryptResumeId: conf.resume.resumeId,
-          })
-          pushAutoReplyLog('info', 'resume', `已同意并发送附件简历：${conf.resume.resumeName}`, {
-            mid: resumeMsg.mid,
-            resumeId: conf.resume.resumeId,
-            company: friend?.brandName,
-            hrName: friend?.name,
-            jobTitle: jobInfoByUid.get(uid)?.title,
-          })
-          pushResumeSentRecord({
-            uid,
-            company: friend?.brandName,
-            hrName: friend?.name,
-            jobTitle: jobInfoByUid.get(uid)?.title,
-            resumeName: conf.resume.resumeName,
-            mode: '卡片同意',
-            mid: resumeMsg.mid,
-          })
-        } catch (e) {
-          pushAutoReplyLog('error', 'resume', '自动发送简历失败', {
-            mid: resumeMsg.mid,
-            error: String(e),
-          })
-        }
-      }
-    }
-
-    // 1.5) HR 发起「交换联系方式 / 交换微信」卡片：直接同意，无需配置
-    const contactMsg = msgs.find(isContactExchangeRequest)
-    if (contactMsg) {
-      const exchangeType = contactExchangeType(contactMsg)!
-      const contactLabel = exchangeType === 2 ? '交换微信' : '交换联系方式'
-      if (!securityId) {
-        pushAutoReplyLog('warn', 'contact', `HR 发起${contactLabel}，但缺少 securityId，跳过`, {
-          mid: contactMsg.mid,
-          uid,
-          exchangeType,
-        })
-      } else {
-        try {
-          await acceptContactExchange({ securityId, mid: contactMsg.mid, type: exchangeType })
-          pushAutoReplyLog('info', 'contact', `已同意${contactLabel}`, {
-            mid: contactMsg.mid,
-            exchangeType,
-            company: friend?.brandName,
-            hrName: friend?.name,
-            jobTitle: jobInfoByUid.get(uid)?.title,
-          })
-        } catch (e) {
-          pushAutoReplyLog('error', 'contact', `同意${contactLabel}失败`, {
-            mid: contactMsg.mid,
-            exchangeType,
-            error: String(e),
-          })
-        }
-      }
+          friend,
+        )
     }
 
     // 2) AI 自动回复：一次对话只调用一次 AI，由 AI 判断要发几条
@@ -1706,9 +1887,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   async function scanBacklogInner(): Promise<number> {
     const selfUid = getSelfUid(geek)
     const conf = ctx.conf.formData
-    // 即使 AI 回复和自动发简历都关闭，只要自动回复在运行，仍需处理「交换联系方式」卡片
-    if (!conf.aiReply.enable && !conf.resume.enable) {
-      pushAutoReplyLog('info', 'batch', '自动回复与自动发简历均未启用，仅扫描交换联系方式卡片')
+    // 即使 AI 回复和自动发简历都关闭，只要自动回复在运行，仍需处理系统卡片
+    const autoAcceptOn = conf.autoAcceptCards?.enable !== false
+    if (!conf.aiReply.enable && !conf.resume.enable && !autoAcceptOn) {
+      pushAutoReplyLog('warn', 'batch', '自动回复、自动发简历与自动同意卡片均未启用，跳过扫描')
+      return 0
     }
     let friendIds: number[]
     try {
@@ -1876,11 +2059,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
             .filter((m) => m?.received !== false)
             .map(toIncomingMsg)
             .filter((m): m is IncomingMsg => m !== null)
-            .filter(
-              (m) =>
-                m.fromUid !== selfUid &&
-                (isPlainText(m) || isResumeRequest(m) || isContactExchangeRequest(m)),
-            )
+            .filter((m) => m.fromUid !== selfUid && (isPlainText(m) || isAcceptableCard(m)))
             .filter((m) => !processed.has(m.mid) && !seenMids.has(m.mid))
             .slice(-MAX_MSGS_PER_TURN)
           if (!unreplied.length) {

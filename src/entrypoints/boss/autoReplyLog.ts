@@ -190,6 +190,8 @@ let panelVisible = false
 export interface AutoReplyToolbarState {
   running: boolean
   pending: number
+  /** 是否正在补扫历史未同意卡片 */
+  scanningCards?: boolean
   /** 当前正在处理的会话（AI 正在回复的对象） */
   active?: {
     uid: number
@@ -201,15 +203,18 @@ export interface AutoReplyToolbarState {
 
 let toolbarGetState: (() => AutoReplyToolbarState) | null = null
 let toolbarOnToggle: (() => void) | null = null
+let toolbarOnScanCards: (() => void) | null = null
 let toolbarTickTimer: ReturnType<typeof setInterval> | undefined
 
 /** 由自动回复控制器注册状态与启停回调，供右下角悬浮栏渲染按钮 */
 export function registerAutoReplyToolbar(
   getState: () => AutoReplyToolbarState,
   onToggle: () => void,
+  onScanCards?: () => void,
 ) {
   toolbarGetState = getState
   toolbarOnToggle = onToggle
+  toolbarOnScanCards = onScanCards ?? null
   refreshAutoReplyToolbar()
   // 处理中每秒刷新耗时，让用户看到进度、不会误以为卡死
   if (!toolbarTickTimer) {
@@ -224,10 +229,16 @@ export function refreshAutoReplyToolbar() {
   const shadow = panelHost.shadowRoot
   const runBtn = shadow?.getElementById('bh-ar-run')
   const status = shadow?.getElementById('bh-ar-status')
+  const scanBtn = shadow?.getElementById('bh-ar-scan-cards')
   if (!runBtn || !status || !toolbarGetState) return
-  const { running, pending, active } = toolbarGetState()
+  const { running, pending, active, scanningCards } = toolbarGetState()
   runBtn.textContent = running ? '停止回复消息' : '开始批量回复消息'
   runBtn.className = running ? 'bh-ar-run running' : 'bh-ar-run'
+  if (scanBtn) {
+    scanBtn.textContent = scanningCards ? '补扫中…' : '补扫历史卡片'
+    scanBtn.className = scanningCards ? 'bh-ar-scan-cards active' : 'bh-ar-scan-cards'
+    ;(scanBtn as HTMLButtonElement).disabled = !!scanningCards
+  }
   if (running && active) {
     const elapsed = Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))
     const stage = STAGE_LABEL[active.stage] || '处理中'
@@ -410,6 +421,13 @@ const PANEL_STYLE = `
     box-shadow: 0 2px 8px rgba(0,0,0,.25);
   }
   .bh-ar-run.running { background: #dc2626; }
+  .bh-ar-scan-cards {
+    border: 1px solid #fbbf24; border-radius: 16px; padding: 6px 12px; cursor: pointer;
+    background: #78350f; color: #fef3c7; font-size: 12px; font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  .bh-ar-scan-cards.active { background: #b45309; }
+  .bh-ar-scan-cards:disabled { opacity: .6; cursor: default; }
   .bh-ar-status {
     color: #e5e7eb; font-size: 11px; padding: 2px 8px; border-radius: 10px;
     background: rgba(17,24,39,.85); box-shadow: 0 2px 8px rgba(0,0,0,.25);
@@ -670,6 +688,7 @@ function ensurePanel() {
       <button type="button" class="bh-ar-human-badge" id="bh-ar-human-badge"></button>
       <button type="button" class="bh-ar-debug" id="bh-ar-debug">🐞 调试</button>
       <button type="button" class="bh-ar-run" id="bh-ar-run">开始批量回复消息</button>
+      <button type="button" class="bh-ar-scan-cards" id="bh-ar-scan-cards" title="慢速扫描全部会话历史，补同意所有未处理的简历/联系方式/微信/工作地点卡片">补扫历史卡片</button>
       <button type="button" class="bh-ar-board" id="bh-ar-board">Agent 看板</button>
       <button type="button" class="bh-ar-toggle" id="bh-ar-toggle">自动回复日志</button>
     </div>
@@ -679,6 +698,9 @@ function ensurePanel() {
   const panel = shadow.getElementById('bh-ar-panel')
   shadow.getElementById('bh-ar-run')?.addEventListener('click', () => {
     toolbarOnToggle?.()
+  })
+  shadow.getElementById('bh-ar-scan-cards')?.addEventListener('click', () => {
+    toolbarOnScanCards?.()
   })
   const debugBtn = shadow.getElementById('bh-ar-debug')
   const syncDebug = () => {
