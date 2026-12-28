@@ -54,6 +54,11 @@ export interface FormData {
     /** 用户个人信息与底线（毕业年份、所在城市、到岗时间、薪资、面试形式等），AI 照实作答 */
     prerequisites: string
   }
+  /** 多 Agent 并行回复配置 */
+  autoReply: {
+    /** 并行回复 Agent 数量（1-8），可在看板直接增减 */
+    agentCount: number
+  }
   /** 自动发送附件简历配置（HR 索要简历时自动发送所选简历） */
   resume: {
     enable: boolean

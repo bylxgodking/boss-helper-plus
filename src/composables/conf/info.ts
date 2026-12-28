@@ -186,6 +186,9 @@ export const defaultFormData: FormData = {
     resumeText: '',
     resumeSummary: '',
   },
+  autoReply: {
+    agentCount: 2,
+  },
   aiReply: {
     enable: false,
     prerequisites: '',

@@ -88,6 +88,21 @@ async function toggle(data: 'aiGreeting' | 'aiFiltering' | 'aiReply', enabled: b
             会照实作答，按消息 ID 幂等处理。简历只在 HR
             索要时发送，请先在「简历投递配置」中选择要发送的简历。
           </p>
+          <UFormField
+            label="并行回复 Agent 数量"
+            help="多个 Agent 同时回复不同 HR 以加快速度；也可在右下角「Agent 看板」直接增减，改后即时生效。"
+          >
+            <div class="flex items-center gap-2">
+              <UInput
+                v-model.number="conf.formData.autoReply.agentCount"
+                type="number"
+                min="1"
+                max="8"
+                class="w-24"
+              />
+              <span class="text-xs text-muted">1–8 个，默认 2</span>
+            </div>
+          </UFormField>
           <LLMPromptEdit ref="replyEditor" data="aiReply" />
         </div>
       </template>

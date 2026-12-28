@@ -32,6 +32,8 @@ export interface AutoReplyLogEntry {
   action: AutoReplyLogAction
   message: string
   detail?: string
+  /** 产生该日志的并行回复 Agent 槽位（reply-1..），无则为系统/全局日志 */
+  agentId?: string
 }
 
 /** 已发简历企业的详细记录（用于汇总回看投给过哪些公司/HR） */
@@ -103,6 +105,7 @@ const DETAIL_KEY_LABEL: Record<string, string> = {
   resumeEnable: '自动发简历',
   securityId: '安全凭证',
   exchangeType: '交换类型',
+  agentId: '回复 Agent',
   error: '错误',
   apiError: '接口错误',
   pending: '积压数',
@@ -180,6 +183,8 @@ export async function loadAutoReplyStats() {
 }
 
 export const autoReplyLogs = ref<AutoReplyLogEntry[]>([])
+/** 每个回复 Agent 的独立日志流（agentId -> 该 Agent 的日志数组） */
+export const logsByAgent = ref<Record<string, AutoReplyLogEntry[]>>({})
 let nextId = 1
 let loadPromise: Promise<void> | null = null
 let persistTimer: ReturnType<typeof setTimeout> | undefined
@@ -192,6 +197,9 @@ export interface AutoReplyToolbarState {
   pending: number
   /** 是否正在补扫历史未同意卡片 */
   scanningCards?: boolean
+  /** 当前并行处理中的 Agent 数 / 池内 Agent 总数 */
+  activeAgents?: number
+  agentCount?: number
   /** 当前正在处理的会话（AI 正在回复的对象） */
   active?: {
     uid: number
@@ -231,7 +239,7 @@ export function refreshAutoReplyToolbar() {
   const status = shadow?.getElementById('bh-ar-status')
   const scanBtn = shadow?.getElementById('bh-ar-scan-cards')
   if (!runBtn || !status || !toolbarGetState) return
-  const { running, pending, active, scanningCards } = toolbarGetState()
+  const { running, pending, active, scanningCards, activeAgents, agentCount } = toolbarGetState()
   runBtn.textContent = running ? '停止回复消息' : '开始批量回复消息'
   runBtn.className = running ? 'bh-ar-run running' : 'bh-ar-run'
   if (scanBtn) {
@@ -239,19 +247,18 @@ export function refreshAutoReplyToolbar() {
     scanBtn.className = scanningCards ? 'bh-ar-scan-cards active' : 'bh-ar-scan-cards'
     ;(scanBtn as HTMLButtonElement).disabled = !!scanningCards
   }
+  const agentsTag = agentCount ? ` · ${activeAgents ?? 0}/${agentCount} Agent` : ''
   if (running && active) {
     const elapsed = Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))
     const stage = STAGE_LABEL[active.stage] || '处理中'
     const queue = pending > 0 ? ` · 队列 ${pending}` : ''
     const slowHint = elapsed >= 45 ? ' · 耗时较长，超时将自动重试' : ''
-    status.textContent = `AI 正在回复「${active.name}」的消息 · ${stage} · 已用 ${elapsed}s${queue}${slowHint}`
+    status.textContent = `AI 正在回复「${active.name}」的消息 · ${stage} · 已用 ${elapsed}s${agentsTag}${queue}${slowHint}`
     status.title = status.textContent
     status.className = elapsed >= 45 ? 'bh-ar-status active slow' : 'bh-ar-status active'
   } else {
     status.textContent = running
-      ? pending > 0
-        ? `回复中 · 队列 ${pending}`
-        : '回复中 · 等待新消息'
+      ? `回复中${agentsTag}${pending > 0 ? ` · 队列 ${pending}` : ' · 等待新消息'}`
       : pending > 0
         ? `已停止 · 积压 ${pending} 条`
         : '已停止'
@@ -301,6 +308,15 @@ export async function loadAutoReplyLogs() {
         if (Array.isArray(stored)) {
           autoReplyLogs.value = stored.slice(-MAX_LOGS)
           nextId = Math.max(0, ...stored.map((e) => Number(e.id) || 0)) + 1
+          const byAgent: Record<string, AutoReplyLogEntry[]> = {}
+          for (const e of autoReplyLogs.value) {
+            if (!e.agentId) continue
+            const list = byAgent[e.agentId] ?? []
+            list.push(e)
+            if (list.length > MAX_LOGS_PER_AGENT) list.splice(0, list.length - MAX_LOGS_PER_AGENT)
+            byAgent[e.agentId] = list
+          }
+          logsByAgent.value = byAgent
         }
       } catch (e) {
         logger.warn('自动回复日志: 读取失败', e)
@@ -316,6 +332,7 @@ export async function clearAutoReplyLogs() {
     persistTimer = undefined
   }
   autoReplyLogs.value = []
+  logsByAgent.value = {}
   try {
     await counter.storageSet(STORAGE_KEY, [])
   } catch (e) {
@@ -499,6 +516,15 @@ const PANEL_STYLE = `
     background: #1f2937; color: #9ca3af; font-size: 12px;
   }
   .bh-ar-tabs button.active { background: #2563eb; color: #fff; font-weight: 600; }
+  .bh-ar-agent-filter {
+    display: flex; gap: 4px; padding: 6px 8px; background: #0b1220;
+    border-bottom: 1px solid #1f2937; flex-wrap: wrap;
+  }
+  .bh-ar-agent-filter button {
+    border: 1px solid #334155; border-radius: 6px; padding: 3px 9px; cursor: pointer;
+    background: #16233b; color: #93c5fd; font-size: 11px;
+  }
+  .bh-ar-agent-filter button.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; font-weight: 600; }
   .bh-ar-actions { display: flex; gap: 6px; }
   .bh-ar-actions button {
     border: 0; border-radius: 4px; padding: 2px 8px; cursor: pointer;
@@ -542,6 +568,20 @@ const PANEL_STYLE = `
 
 type PanelTab = 'all' | 'resume' | 'need_human' | 'reply' | 'skip' | 'error'
 let panelTab: PanelTab = 'all'
+/** 单独查看某个 Agent 的日志时为其 agentId；空串表示全部 */
+let panelAgentFilter = ''
+
+/** 由看板「日志」按钮调用：打开日志面板并只看指定 Agent 的日志 */
+export function showAgentLogs(agentId: string) {
+  panelAgentFilter = agentId
+  panelTab = 'all'
+  panelVisible = true
+  const panel = panelHost?.shadowRoot?.getElementById('bh-ar-panel')
+  if (panel) panel.style.display = 'block'
+  renderAgentFilter()
+  renderPanelTabs()
+  renderPanel()
+}
 
 function escHtml(s: string): string {
   return s.replace(
@@ -600,10 +640,13 @@ function renderResumeTable(): string {
 }
 
 function renderLogsList(): string {
+  const source = panelAgentFilter
+    ? (logsByAgent.value[panelAgentFilter] ?? [])
+    : autoReplyLogs.value
   const filtered =
     panelTab === 'all'
-      ? autoReplyLogs.value
-      : autoReplyLogs.value.filter((e) => {
+      ? source
+      : source.filter((e) => {
           if (panelTab === 'error') return e.level === 'error' || e.action === 'error'
           return e.action === panelTab
         })
@@ -627,8 +670,35 @@ function renderLogsList(): string {
     .join('')
 }
 
+function renderAgentFilter() {
+  const el = panelHost?.shadowRoot?.getElementById('bh-ar-agent-filter')
+  if (!el) return
+  const ids = Object.keys(logsByAgent.value).sort((a, b) => {
+    const na = Number(a.replace('reply-', '')) || 0
+    const nb = Number(b.replace('reply-', '')) || 0
+    return na - nb
+  })
+  if (!ids.length) {
+    el.style.display = 'none'
+    el.innerHTML = ''
+    return
+  }
+  el.style.display = 'flex'
+  const chips = [
+    `<button type="button" data-agent="" class="${panelAgentFilter === '' ? 'active' : ''}">全部 Agent</button>`,
+    ...ids.map(
+      (id) =>
+        `<button type="button" data-agent="${escHtml(id)}" class="${
+          panelAgentFilter === id ? 'active' : ''
+        }">${escHtml(id.replace('reply-', 'A'))} · ${logsByAgent.value[id]!.length}</button>`,
+    ),
+  ]
+  el.innerHTML = chips.join('')
+}
+
 function renderPanel() {
   if (!panelBody) return
+  renderAgentFilter()
   panelBody.innerHTML = panelTab === 'resume' ? renderResumeTable() : renderLogsList()
 }
 
@@ -681,6 +751,7 @@ function ensurePanel() {
       <div class="bh-ar-stats" id="bh-ar-stats">剩余未回 0 条 · 今日已回 0 条</div>
       <div class="bh-ar-resume-stats" id="bh-ar-resume-stats">已发简历 0 次 · 涉及 0 家企业</div>
       <div class="bh-ar-tabs" id="bh-ar-tabs"></div>
+      <div class="bh-ar-agent-filter" id="bh-ar-agent-filter" style="display:none"></div>
       <div class="bh-ar-list" id="bh-ar-list"></div>
     </div>
     <div class="bh-ar-bar">
@@ -746,6 +817,13 @@ function ensurePanel() {
     renderPanelTabs()
     renderPanel()
   })
+  shadow.getElementById('bh-ar-agent-filter')?.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement)?.closest('button[data-agent]') as HTMLElement | null
+    if (!btn) return
+    panelAgentFilter = btn.dataset.agent ?? ''
+    renderAgentFilter()
+    renderPanel()
+  })
   ;(document.body || document.documentElement).appendChild(host)
   panelHost = host
   refreshAutoReplyToolbar()
@@ -756,11 +834,14 @@ function ensurePanel() {
   if (panelVisible) renderPanel()
 }
 
+const MAX_LOGS_PER_AGENT = 300
+
 export function pushAutoReplyLog(
   level: AutoReplyLogLevel,
   action: AutoReplyLogAction,
   message: string,
   detail?: unknown,
+  agentId?: string,
 ) {
   // 带 uid 的日志自动补上「联系人」名片，避免只看到一串看不懂的 uid/mid
   let enriched = detail
@@ -782,14 +863,21 @@ export function pushAutoReplyLog(
     action,
     message,
     detail: stringifyDetail(enriched),
+    agentId,
   }
   autoReplyLogs.value.push(entry)
   if (autoReplyLogs.value.length > MAX_LOGS) {
     autoReplyLogs.value.splice(0, autoReplyLogs.value.length - MAX_LOGS)
   }
+  if (agentId) {
+    const list = logsByAgent.value[agentId] ? [...logsByAgent.value[agentId]!] : []
+    list.push(entry)
+    if (list.length > MAX_LOGS_PER_AGENT) list.splice(0, list.length - MAX_LOGS_PER_AGENT)
+    logsByAgent.value = { ...logsByAgent.value, [agentId]: list }
+  }
   schedulePersist()
   const logDetail = entry.detail ? { detail: entry.detail } : undefined
-  const prefix = `[自动回复:${action}] ${message}`
+  const prefix = `${agentId ? `[${agentId}] ` : ''}[自动回复:${action}] ${message}`
   if (level === 'error') logger.error(prefix, logDetail)
   else if (level === 'warn') logger.warn(prefix, logDetail)
   else logger.info(prefix, logDetail)
@@ -800,6 +888,7 @@ export function pushAutoReplyLog(
     `[${ACTION_LABEL[action] || action}] ${message}`,
     entry.detail,
     'reply',
+    agentId,
   )
 
   if (document.body) {

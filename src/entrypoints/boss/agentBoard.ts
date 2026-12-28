@@ -58,9 +58,7 @@ type OfficeDim = '2d' | 'iso' | '3d'
 const OFFICE_VIEW_KEY = '__BH_OFFICE_VIEW__'
 const OFFICE_SCENE_KEY = '__BH_OFFICE_SCENE__'
 function getOfficeSceneClass(): OfficeSceneCtor | null {
-  const api = (globalThis as any).AgentOfficeScene as
-    | { Scene?: OfficeSceneCtor }
-    | undefined
+  const api = (globalThis as any).AgentOfficeScene as { Scene?: OfficeSceneCtor } | undefined
   return api?.Scene ?? null
 }
 
@@ -108,9 +106,7 @@ const GREETING_STAGES: Array<{ key: GreetingStage; label: string }> = [
   { key: 'send', label: '发送招呼语' },
   { key: 'done', label: '完成' },
 ]
-const GREETING_INDEX = new Map<GreetingStage, number>(
-  GREETING_STAGES.map((s, i) => [s.key, i]),
-)
+const GREETING_INDEX = new Map<GreetingStage, number>(GREETING_STAGES.map((s, i) => [s.key, i]))
 
 /** 工作流任务 id → 看板阶段 */
 const TASK_STAGE: Record<string, GreetingStage> = {
@@ -194,6 +190,8 @@ export type AgentStatus = 'running' | 'queued' | 'need_human' | 'error' | 'done'
 export interface AgentState {
   uid: number
   name: string
+  /** 处理该会话的回复 Agent 槽位，如 reply-1 */
+  agentId?: string
   stage: AgentStage
   status: AgentStatus
   action: string
@@ -203,11 +201,26 @@ export interface AgentState {
   detail?: string
 }
 
+/** 并行回复 Agent 槽位状态（每个 worker 独立） */
+export interface ReplyWorkerState {
+  agentId: string
+  label: string
+  status: 'idle' | 'running' | 'error'
+  stage: AgentStage
+  action: string
+  uid?: number
+  name?: string
+  startedAt: number
+  stageAt: number
+}
+
 export interface BoardEvent {
   id: number
   time: string
   level: 'info' | 'warn' | 'error' | 'debug'
   agent: 'greeting' | 'reply' | 'system'
+  /** 产生该事件的回复 Agent 槽位，如 reply-1 */
+  agentId?: string
   text: string
   detail?: string
 }
@@ -236,11 +249,17 @@ const STAGE_INDEX = new Map<AgentStage, number>(REPLY_STAGES.map((s, i) => [s.ke
 
 const HOST_ID = 'bh-agent-board'
 const DEBUG_KEY = '__BH_LOG_LEVEL__'
+const WORKER_COUNT_KEY = 'bh-reply-agent-count'
 const MAX_AGENTS = 40
+export const MAX_REPLY_AGENTS = 8
 const MAX_EVENTS = 120
 const MAX_DEBUG_EVENTS = 400
 
 const agents = new Map<number, AgentState>()
+const replyWorkers = new Map<string, ReplyWorkerState>()
+let replyWorkerCount = 2
+let workerCountListener: ((n: number) => void) | null = null
+let viewAgentLogListener: ((agentId: string) => void) | null = null
 const events: BoardEvent[] = []
 let nextEventId = 1
 let debugMode = false
@@ -274,7 +293,10 @@ function nowTime(): string {
 }
 
 function esc(s: string): string {
-  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+  return s.replace(
+    /[&<>"]/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!,
+  )
 }
 
 export function isDebugMode(): boolean {
@@ -338,6 +360,7 @@ function syncDebugButton() {
 export function agentBoardSetAgent(info: {
   uid: number
   name?: string
+  agentId?: string
   stage: AgentStage
   status: AgentStatus
   action: string
@@ -349,6 +372,7 @@ export function agentBoardSetAgent(info: {
   const agent: AgentState = {
     uid: info.uid,
     name: info.name || prev?.name || `uid=${info.uid}`,
+    agentId: info.agentId ?? prev?.agentId,
     stage: info.stage,
     status: info.status,
     action: info.action,
@@ -384,6 +408,86 @@ export function agentBoardSetSystem(patch: Partial<BoardSystem>) {
   syncOfficeAgents()
 }
 
+/** 回复 Agent 槽位标识（reply-1 .. reply-N） */
+export function replyAgentId(index: number): string {
+  return `reply-${index}`
+}
+
+export function replyAgentLabel(index: number): string {
+  return `回复 Agent ${index}`
+}
+
+export function agentBoardGetWorkerCount(): number {
+  return replyWorkerCount
+}
+
+/** 注册 Agent 数量变更回调（由 chatAutoReply 监听，实时扩缩 worker 池） */
+export function agentBoardOnWorkerCountChange(cb: ((n: number) => void) | null) {
+  workerCountListener = cb
+}
+
+/** 注册「查看某 Agent 日志」回调 */
+export function agentBoardOnViewAgentLog(cb: ((agentId: string) => void) | null) {
+  viewAgentLogListener = cb
+}
+
+/** 初始化回复 Agent 数量（不触发 worker 池变更回调） */
+export function agentBoardInitWorkerCount(n: number) {
+  replyWorkerCount = Math.max(1, Math.min(MAX_REPLY_AGENTS, Math.round(Number(n) || 1)))
+}
+
+/** 设置回复 Agent 数量（1..MAX_REPLY_AGENTS），持久化并通知 worker 池 */
+export function agentBoardSetWorkerCount(n: number) {
+  const next = Math.max(1, Math.min(MAX_REPLY_AGENTS, Math.round(Number(n) || 1)))
+  if (next === replyWorkerCount) return
+  const prev = replyWorkerCount
+  replyWorkerCount = next
+  // 移除多余槽位的运行时状态
+  for (const key of [...replyWorkers.keys()]) {
+    const idx = Number(key.replace('reply-', ''))
+    if (idx > next) replyWorkers.delete(key)
+  }
+  try {
+    localStorage.setItem(WORKER_COUNT_KEY, String(next))
+  } catch {
+    // ignore
+  }
+  workerCountListener?.(next)
+  agentBoardPushEvent('info', `回复 Agent 数量：${prev} → ${next}`, undefined, 'system')
+  renderWorkerBar()
+  renderTabs()
+  syncOfficeAgents()
+}
+
+/** 更新单个回复 Agent 槽位的状态 */
+export function agentBoardSetWorker(
+  agentId: string,
+  patch: Partial<Omit<ReplyWorkerState, 'agentId' | 'label'>>,
+) {
+  const now = Date.now()
+  const prev = replyWorkers.get(agentId)
+  const idx = Number(agentId.replace('reply-', '')) || 1
+  const next: ReplyWorkerState = {
+    agentId,
+    label: replyAgentLabel(idx),
+    status: patch.status ?? prev?.status ?? 'idle',
+    stage: patch.stage ?? prev?.stage ?? 'queued',
+    action: patch.action ?? prev?.action ?? '待机',
+    uid: patch.uid ?? prev?.uid,
+    name: patch.name ?? prev?.name,
+    startedAt: prev?.startedAt ?? now,
+    stageAt:
+      patch.stage !== undefined && patch.stage !== prev?.stage ? now : (prev?.stageAt ?? now),
+  }
+  replyWorkers.set(agentId, next)
+  if (boardVisible && (activeTab === 'reply' || activeTab === 'office')) renderWorkerBar()
+  syncOfficeAgents()
+}
+
+export function agentBoardGetWorkers(): ReplyWorkerState[] {
+  return [...replyWorkers.values()]
+}
+
 // ─────────────────── 像素办公室（两个 AI 小人） ───────────────────
 
 let officeScene: OfficeScene | null = null
@@ -405,7 +509,18 @@ const OFFICE_TAG: Record<OfficeStatus, string> = {
   error: '异常',
 }
 
-/** 把两条 Agent 流水线的实时状态映射成办公室里的两个小人 */
+const REPLY_AGENT_COLORS = [
+  '#38bdf8',
+  '#34d399',
+  '#a78bfa',
+  '#fb7185',
+  '#fbbf24',
+  '#22d3ee',
+  '#f472b6',
+  '#4ade80',
+]
+
+/** 把打招呼 Agent 与 N 个并行回复 Agent 的实时状态映射成办公室小人 */
 function buildOfficeAgents(): OfficeAgent[] {
   const gStatus: OfficeStatus =
     greeting.status === 'error'
@@ -417,22 +532,8 @@ function buildOfficeAgents(): OfficeAgent[] {
             ? 'thinking'
             : 'executing'
         : 'done'
-  const runningReply = [...agents.values()].filter((a) => a.status === 'running')
-  const rStatus: OfficeStatus =
-    system.needHuman > 0 && !runningReply.length
-      ? 'waiting'
-      : runningReply.some((a) => a.stage === 'send')
-        ? 'replying'
-        : runningReply.some((a) => a.stage === 'ai')
-          ? 'thinking'
-          : runningReply.length
-            ? 'executing'
-            : system.running
-              ? 'thinking'
-              : 'done'
-  const replyAction = runningReply[0]?.action || (system.running ? '等待新消息' : '待机')
   const gAction = greeting.status === 'running' ? greeting.action || '处理岗位中' : '等待执行'
-  return [
+  const list: OfficeAgent[] = [
     {
       key: 'greeting',
       seed: 11,
@@ -441,15 +542,38 @@ function buildOfficeAgents(): OfficeAgent[] {
       brand: { color: '#f59e0b', name: '打招呼 Agent' },
       title: `打招呼 · ${gAction}`,
     },
-    {
-      key: 'reply',
-      seed: 42,
-      status: rStatus,
-      idle: rStatus === 'done',
-      brand: { color: '#38bdf8', name: 'AI 自动回复 Agent' },
-      title: `自动回复 · ${replyAction}`,
-    },
   ]
+  for (let i = 1; i <= replyWorkerCount; i++) {
+    const id = replyAgentId(i)
+    const w = replyWorkers.get(id)
+    const running = w?.status === 'running'
+    let status: OfficeStatus = 'done'
+    if (w?.status === 'error') status = 'error'
+    else if (running) {
+      status =
+        w.stage === 'send'
+          ? 'replying'
+          : w.stage === 'ai'
+            ? 'thinking'
+            : w.stage === 'queued'
+              ? 'waiting'
+              : 'executing'
+    } else if (system.needHuman > 0 && !system.running) status = 'waiting'
+    else if (system.running) status = 'thinking'
+    const action = running ? w?.action || '回复中' : system.running ? '等待新消息' : '待机'
+    list.push({
+      key: id,
+      seed: 40 + i * 7,
+      status,
+      idle: status === 'done',
+      brand: {
+        color: REPLY_AGENT_COLORS[(i - 1) % REPLY_AGENT_COLORS.length]!,
+        name: replyAgentLabel(i),
+      },
+      title: `${replyAgentLabel(i)} · ${action}`,
+    })
+  }
+  return list
 }
 
 let lastOfficeAgentsSig = ''
@@ -461,6 +585,13 @@ function syncOfficeAgents() {
   lastOfficeAgentsSig = sig
   officeScene?.setAgents(list)
   officeScene3d?.setAgents(list)
+  const alive = new Set(list.map((a) => a.key))
+  for (const [k, tag] of officeTags) {
+    if (!alive.has(k)) {
+      tag.remove()
+      officeTags.delete(k)
+    }
+  }
   for (const a of list) {
     let tag = officeTags.get(a.key)
     if (!tag) {
@@ -666,6 +797,7 @@ export function agentBoardPushEvent(
   text: string,
   detail?: string,
   agent: BoardEvent['agent'] = 'reply',
+  agentId?: string,
 ) {
   if (level === 'debug' && !debugMode) return
   const ev: BoardEvent = {
@@ -673,6 +805,7 @@ export function agentBoardPushEvent(
     time: nowTime(),
     level,
     agent,
+    agentId,
     text,
     detail: debugMode ? detail : undefined,
   }
@@ -856,6 +989,34 @@ const STYLE = `
     animation: ab-sweep 1.8s infinite;
   }
   .ab-g-cell.error { background: #450a0a; border-color: #f87171; color: #fecaca; }
+  /* 并行回复 Agent 池控制条 */
+  .ab-worker-bar { padding: 8px 14px; background: #0e1a30; border-bottom: 1px solid #1e293b; }
+  .ab-wbar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 11px; color: #94a3b8; }
+  .ab-wbar-head b { color: #7dd3fc; }
+  .ab-wbar-ctl { display: flex; align-items: center; gap: 5px; }
+  .ab-wbtn {
+    border: 1px solid #334155; border-radius: 7px; padding: 3px 9px; cursor: pointer;
+    background: #16233b; color: #cbd5e1; font-size: 11px; font-weight: 600;
+  }
+  .ab-wbtn:hover:not(:disabled) { border-color: #38bdf8; color: #fff; }
+  .ab-wbtn:disabled { opacity: .4; cursor: default; }
+  .ab-wcards { display: flex; flex-wrap: wrap; gap: 6px; }
+  .ab-wcard {
+    display: flex; align-items: center; gap: 7px; padding: 4px 8px; border-radius: 8px;
+    background: #131f36; border: 1px solid #1e293b; min-width: 146px;
+  }
+  .ab-wcard.run { border-color: #0e7490; background: #0c2b3d; }
+  .ab-wcard.err { border-color: #7f1d1d; background: #2a1215; }
+  .ab-wdot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .ab-winfo { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  .ab-wname { font-size: 11px; font-weight: 600; color: #e2e8f0; }
+  .ab-wact { font-size: 10px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
+  .ab-wlog {
+    border: 1px solid #334155; border-radius: 6px; padding: 2px 6px; cursor: pointer;
+    background: #1e293b; color: #93c5fd; font-size: 10px; flex: none;
+  }
+  .ab-wlog:hover { border-color: #38bdf8; color: #fff; }
+  .ab-who-agent { font-size: 10px; color: #93c5fd; background: #172554; padding: 0 5px; border-radius: 5px; }
   /* 自动回复 Agent 专属视图 */
   .ab-phases {
     display: grid; grid-template-columns: 190px repeat(7, 1fr);
@@ -1002,10 +1163,10 @@ function renderTabs() {
   const gRun = greeting.status === 'running'
   const rRun = [...agents.values()].filter((a) => a.status === 'running').length
   const gBadge = gRun ? '运行中' : greeting.status === 'error' ? '异常' : '待机'
-  const rBadge = rRun ? `${rRun} 运行中` : `${agents.size} 会话`
+  const rBadge = rRun ? `${rRun}/${replyWorkerCount} 运行中` : `${replyWorkerCount} 个 Agent`
   tabsEl.innerHTML = `
     <button type="button" class="ab-tab ${activeTab === 'office' ? 'on' : ''}" data-tab="office">
-      🏢 办公室 <span class="badge ${gRun || rRun ? 'run' : ''}">2 个 AI</span>
+      🏢 办公室 <span class="badge ${gRun || rRun ? 'run' : ''}">${1 + replyWorkerCount} 个 AI</span>
     </button>
     <button type="button" class="ab-tab ${activeTab === 'greeting' ? 'on' : ''}" data-tab="greeting">
       打招呼 Agent <span class="badge ${gRun ? 'run' : ''}">${gBadge}</span>
@@ -1066,11 +1227,45 @@ function renderGreeting() {
   `
 }
 
+/** 回复 Agent 池控制条：增减并行 Agent 数量 + 展示每个 Agent 的实时状态与独立日志入口 */
+function renderWorkerBar() {
+  const bar = host?.shadowRoot?.getElementById('ab-worker-bar')
+  if (!bar) return
+  const cards = Array.from({ length: replyWorkerCount }, (_, i) => {
+    const id = replyAgentId(i + 1)
+    const w = replyWorkers.get(id)
+    const status = w?.status ?? 'idle'
+    const cls = status === 'running' ? 'run' : status === 'error' ? 'err' : 'idle'
+    const act = w?.action || '待机'
+    const who = w?.name ? ` · ${esc(w.name)}` : ''
+    const color = REPLY_AGENT_COLORS[i % REPLY_AGENT_COLORS.length]
+    return `<div class="ab-wcard ${cls}" data-agent="${id}">
+      <i class="ab-wdot" style="background:${color}"></i>
+      <div class="ab-winfo">
+        <span class="ab-wname">${replyAgentLabel(i + 1)}</span>
+        <span class="ab-wact" title="${esc(act + who)}">${esc(act)}${who}</span>
+      </div>
+      <button type="button" class="ab-wlog" data-view-log="${id}" title="查看该 Agent 的独立日志">日志</button>
+    </div>`
+  }).join('')
+  bar.innerHTML = `
+    <div class="ab-wbar-head">
+      <span>并行回复 Agent <b>${replyWorkerCount}</b> 个 · 同时处理不同 HR</span>
+      <div class="ab-wbar-ctl">
+        <button type="button" class="ab-wbtn" data-act="dec" ${replyWorkerCount <= 1 ? 'disabled' : ''}>−</button>
+        <button type="button" class="ab-wbtn" data-act="inc" ${replyWorkerCount >= MAX_REPLY_AGENTS ? 'disabled' : ''}>+ 新增</button>
+      </div>
+    </div>
+    <div class="ab-wcards">${cards}</div>
+  `
+}
+
 function renderRows() {
   if (!rowsEl) return
   const list = sortedAgents()
   if (!list.length) {
-    rowsEl.innerHTML = '<div class="ab-empty">暂无会话 Agent · 开始批量回复后将实时显示每个会话的进度</div>'
+    rowsEl.innerHTML =
+      '<div class="ab-empty">暂无会话 Agent · 开始批量回复后将实时显示每个会话的进度</div>'
   } else {
     rowsEl.innerHTML = list
       .map((a) => {
@@ -1080,6 +1275,7 @@ function renderRows() {
             <div class="ab-name" title="${esc(a.name)}">${esc(a.name)}</div>
             <div class="ab-meta">
               <span class="ab-state ${a.status}">${STATUS_LABEL[a.status]}</span>
+              ${a.agentId ? `<span class="ab-who-agent">${esc(a.agentId.replace('reply-', 'A'))}</span>` : ''}
               <span class="ab-timer">${elapsedText(a)}</span>
             </div>
           </div>
@@ -1143,7 +1339,7 @@ function renderEvents() {
     .map(
       (e) => `<div class="ab-event ${e.level}">
         <span class="t">${esc(e.time)}</span>
-        <span class="who">[${AGENT_TAG[e.agent]}]</span>
+        <span class="who">[${AGENT_TAG[e.agent]}${e.agentId ? ` ${esc(e.agentId.replace('reply-', 'A'))}` : ''}]</span>
         <div class="body">
           <div class="m">${esc(e.text)}</div>
           ${e.detail ? `<div class="ab-detail">${esc(e.detail)}</div>` : ''}
@@ -1180,8 +1376,7 @@ function ensureHost() {
   if (old) old.remove()
   const el = document.createElement('div')
   el.id = HOST_ID
-  el.style.cssText =
-    'position:fixed;right:12px;bottom:58px;z-index:2147482999;pointer-events:auto;'
+  el.style.cssText = 'position:fixed;right:12px;bottom:58px;z-index:2147482999;pointer-events:auto;'
   const shadow = el.attachShadow({ mode: 'open' })
   const style = document.createElement('style')
   style.textContent = STYLE
@@ -1211,12 +1406,13 @@ function ensureHost() {
       </div>
       <div class="ab-office-legend">
         <span><i style="background:#f59e0b"></i>打招呼 Agent</span>
-        <span><i style="background:#38bdf8"></i>AI 自动回复 Agent</span>
+        <span><i style="background:#38bdf8"></i>AI 自动回复 Agent ×${replyWorkerCount}</span>
         <span>可拖拽平移 · 滚轮缩放</span>
       </div>
     </div>
     <div id="ab-greeting-body" style="display:none"><div id="ab-greeting"></div></div>
     <div id="ab-reply-body" style="display:none">
+      <div class="ab-worker-bar" id="ab-worker-bar"></div>
       <div class="ab-phases">
         <span>会话 / 状态</span>
         ${REPLY_STAGES.map((s) => `<span class="ab-phase" data-stage="${s.key}">${s.label}</span>`).join('')}
@@ -1244,6 +1440,17 @@ function ensureHost() {
     const tab = btn?.dataset.tab as 'office' | 'greeting' | 'reply' | undefined
     if (tab) setTab(tab)
   })
+  host?.shadowRoot?.getElementById('ab-worker-bar')?.addEventListener('click', (ev) => {
+    const target = ev.target as HTMLElement
+    const logBtn = target.closest<HTMLElement>('button[data-view-log]')
+    if (logBtn?.dataset.viewLog) {
+      viewAgentLogListener?.(logBtn.dataset.viewLog)
+      return
+    }
+    const actBtn = target.closest<HTMLElement>('button[data-act]')
+    if (!actBtn || actBtn.hasAttribute('disabled')) return
+    agentBoardSetWorkerCount(replyWorkerCount + (actBtn.dataset.act === 'inc' ? 1 : -1))
+  })
   shadow.getElementById('ab-close')?.addEventListener('click', () => agentBoardToggle(false))
   shadow.getElementById('ab-debug')?.addEventListener('click', () => toggleDebugMode())
   shadow.getElementById('ab-export')?.addEventListener('click', () => {
@@ -1260,6 +1467,7 @@ function ensureHost() {
   syncDebugButton()
   renderTabs()
   renderGreeting()
+  renderWorkerBar()
   renderRows()
   renderSystem()
   renderEvents()
@@ -1274,6 +1482,7 @@ export function agentBoardToggle(force?: boolean) {
     ensureHost()
     if (host) host.style.display = 'block'
     renderGreeting()
+    renderWorkerBar()
     renderRows()
     renderSystem()
     renderEvents()
@@ -1292,6 +1501,10 @@ export function agentBoardMount() {
     if (savedDim === '2d' || savedDim === 'iso' || savedDim === '3d') officeDim = savedDim
     const savedScene = localStorage.getItem(OFFICE_SCENE_KEY)
     if (savedScene) officeScene3dId = savedScene
+    const savedCount = Number(localStorage.getItem(WORKER_COUNT_KEY))
+    if (Number.isFinite(savedCount) && savedCount >= 1) {
+      replyWorkerCount = Math.min(MAX_REPLY_AGENTS, Math.round(savedCount))
+    }
   } catch {
     // ignore
   }
@@ -1317,6 +1530,8 @@ export function agentBoardExportLogs(extra?: Record<string, unknown>): string {
       debugMode,
       greetingAgent: greeting,
       system,
+      replyWorkerCount,
+      replyWorkers: [...replyWorkers.values()],
       replyAgents: sortedAgents(),
       events,
       ...extra,
