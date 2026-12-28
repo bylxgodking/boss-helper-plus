@@ -483,14 +483,14 @@ const testModelRef = useTemplateRef('testModel')
       </div>
       <UFormField
         v-if="data === 'aiReply'"
-        label="前提条件"
-        help="用自然语言写明你的底线，例如：薪资不低于 20K、仅接受线上面试、不接受外包/驻场、双休等。HR 的每条消息都会回复，AI 会按这些条件组织回复口径。"
+        label="个人信息与底线"
+        help="随便写你的实际情况和底线，AI 会照实回答 HR 的相关提问并据此把握口径：如毕业年份、目前所在城市、到岗时间、求职状态、期望薪资、只接受线上面试、不接受外包/驻场等。没写的不会替你编造，拿不准的会提醒你本人介入。"
       >
         <UTextarea
           v-model="prerequisites"
-          :rows="3"
+          :rows="4"
           autoresize
-          placeholder="例如：期望薪资 20-30K，只接受线上面试，不接受外包和驻场；涉及身份证、银行卡、验证码等隐私礼貌婉拒"
+          placeholder="例如：2027 年毕业，目前人在辽宁，月内到岗，只能线上面试；期望薪资 20-30K，不接受外包和驻场；涉及身份证、银行卡、验证码等隐私礼貌婉拒"
           class="w-full"
         />
       </UFormField>

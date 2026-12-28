@@ -220,6 +220,28 @@ const FROM_VERSION: [string, (from: Partial<FormData>) => Partial<FormData>][] =
       return from
     },
   ],
+  [
+    '20261228',
+    (from) => {
+      // 「前提条件」重构为「个人信息与底线」：仅刷新仍是旧版默认提示词的用户，自定义提示词保持不变
+      const replyText = Array.isArray(from.aiReply?.prompt)
+        ? from.aiReply.prompt
+            .map((m: any) => (typeof m?.content === 'string' ? m.content : ''))
+            .join('\n')
+        : ''
+      if (
+        replyText.includes('## 求职者前提条件') ||
+        replyText.includes('【前提条件】求职者设定的')
+      ) {
+        from.aiReply = {
+          ...defaultFormData.aiReply,
+          ...from.aiReply,
+          prompt: jsonClone(defaultFormData.aiReply.prompt),
+        }
+      }
+      return from
+    },
+  ],
 ]
 
 export const useConf = () => {

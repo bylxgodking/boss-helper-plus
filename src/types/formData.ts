@@ -51,7 +51,7 @@ export interface FormData {
     resumeSummary: string
   }
   aiReply: FormDataAi & {
-    /** 用户配置的自动回复前提条件，例如薪资范围、仅线上面试等 */
+    /** 用户个人信息与底线（毕业年份、所在城市、到岗时间、薪资、面试形式等），AI 照实作答 */
     prerequisites: string
   }
   /** 自动发送附件简历配置（HR 索要简历时自动发送所选简历） */
