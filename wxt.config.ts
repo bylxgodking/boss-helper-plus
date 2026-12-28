@@ -1,3 +1,4 @@
+import { readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'path'
 
 import ui from '@nuxt/ui/vite'
@@ -32,10 +33,47 @@ const extKey = (browser: string) => {
   return { key: keys[browser] }
 }
 
+// WXT 使用的 zero-zip 会把 zip 条目的 DOS 日期写为 0（1980-00-00），Firefox 会判定为损坏。这里修正为合法日期。
+async function fixZipDates(zipPath: string) {
+  const buf = await readFile(zipPath)
+  const now = new Date()
+  const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f)
+  const dosDate = (((now.getFullYear() - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0x0f) << 5) | (now.getDate() & 0x1f)
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+  if (eocd < 0) return
+  let offset = buf.readUInt32LE(eocd + 16)
+  const entries = buf.readUInt16LE(eocd + 10)
+  for (let i = 0; i < entries; i++) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) break
+    buf.writeUInt16LE(dosTime, offset + 12)
+    buf.writeUInt16LE(dosDate, offset + 14)
+    const local = buf.readUInt32LE(offset + 42)
+    if (buf.readUInt32LE(local) === 0x04034b50) {
+      buf.writeUInt16LE(dosTime, local + 10)
+      buf.writeUInt16LE(dosDate, local + 12)
+    }
+    offset += 46 + buf.readUInt16LE(offset + 28) + buf.readUInt16LE(offset + 30) + buf.readUInt16LE(offset + 32)
+  }
+  await writeFile(zipPath, buf)
+}
+
 export default defineConfig({
   srcDir: 'src',
   outDirTemplate: '{{browser}}-mv{{manifestVersion}}',
   modules: ['@wxt-dev/module-vue'],
+  hooks: {
+    'build:manifestGenerated': (wxt, manifest) => {
+      if (wxt.config.browser === 'firefox') {
+        // Firefox < 128 不认识 content_scripts.world，且默认就是 ISOLATED，移除避免升级兼容问题
+        for (const script of manifest.content_scripts ?? []) {
+          delete (script as { world?: string }).world
+        }
+      }
+    },
+    'zip:done': async (_wxt, zipFiles) => {
+      for (const zipPath of zipFiles) await fixZipDates(zipPath)
+    },
+  },
   zip: {
     excludeSources: ['**/.env*'],
   },
