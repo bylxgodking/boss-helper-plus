@@ -461,6 +461,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   let lastMqttDisconnectLogAt = 0
   let mqttDisconnectCount = 0
   let mqttDisconnectWindowStart = 0
+  let lastMqttDisconnectCountAt = 0
   const dupSkipLogged = new Set<string>()
 
   /** 阶段名 → Agent 看板展示的简短动作 */
@@ -965,13 +966,19 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       }
     } else if (event === 'close' || event === 'offline') {
       boardSyncSystem({ mqtt: '断开重连中', mqttOk: false })
-      if (mqttDisconnectWindowStart && now - mqttDisconnectWindowStart > 60_000) {
-        mqttDisconnectCount = 0
-        mqttDisconnectWindowStart = now
-      } else if (!mqttDisconnectWindowStart) {
-        mqttDisconnectWindowStart = now
+      // 同一次断开 close / offline 会先后各触发一次，只按一次计，避免阈值被翻倍误触发
+      const selfInitiated = /主动断开重连|等待业务回执超时/.test(reason)
+      const sameDrop = lastMqttDisconnectCountAt > 0 && now - lastMqttDisconnectCountAt < 3000
+      if (!selfInitiated && !sameDrop) {
+        lastMqttDisconnectCountAt = now
+        if (mqttDisconnectWindowStart && now - mqttDisconnectWindowStart > 60_000) {
+          mqttDisconnectCount = 0
+          mqttDisconnectWindowStart = now
+        } else if (!mqttDisconnectWindowStart) {
+          mqttDisconnectWindowStart = now
+        }
+        mqttDisconnectCount++
       }
-      mqttDisconnectCount++
       if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
         lastMqttDisconnectLogAt = now
         pushAutoReplyLog(
@@ -981,6 +988,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           {
             reason: reason || '未知原因',
             count: mqttDisconnectCount,
+            selfInitiated,
           },
         )
       }
@@ -1118,6 +1126,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
     }
   }
 
+  let lastClientMid = 0
+  /** 生成单调递增的 clientMid，避免多 Agent 同一毫秒发送时 clientMid 冲突导致回执错配 */
+  function nextClientMid(): number {
+    const now = Date.now()
+    lastClientMid = now > lastClientMid ? now : lastClientMid + 1
+    return lastClientMid
+  }
+
   async function sendText(uid: number, encryptUid: string, text: string, agentId?: string) {
     const log = agentLog(agentId)
     await withDeadline(
@@ -1130,7 +1146,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           friendSource: 0,
           encryptUid,
           encryptGid: '',
-          clientMid: Date.now(),
+          clientMid: nextClientMid(),
         }
         const m = geek.msgBuilder.createTextMessage(stanza, { text })
         const sendStart = Date.now()

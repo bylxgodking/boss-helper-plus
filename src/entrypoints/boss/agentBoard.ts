@@ -1440,7 +1440,7 @@ function ensureHost() {
     const tab = btn?.dataset.tab as 'office' | 'greeting' | 'reply' | undefined
     if (tab) setTab(tab)
   })
-  host?.shadowRoot?.getElementById('ab-worker-bar')?.addEventListener('click', (ev) => {
+  shadow.getElementById('ab-worker-bar')?.addEventListener('click', (ev) => {
     const target = ev.target as HTMLElement
     const logBtn = target.closest<HTMLElement>('button[data-view-log]')
     if (logBtn?.dataset.viewLog) {

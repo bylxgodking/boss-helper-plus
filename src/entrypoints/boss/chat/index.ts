@@ -252,7 +252,24 @@ export class GeekChatClientManager {
     })
   }
 
+  private sendQueue: Promise<void> = Promise.resolve()
+
+  /**
+   * 串行化 MQTT 发布：多个并行回复 Agent 共用同一条 MQTT 连接，
+   * 并发 publish 会导致 clientMid 冲突 / 回执错配 / 单次超时强断牵连其他发送，
+   * 因此 AI 生成保持并行，真正发送按队列逐个进行。
+   */
   async send(payload: Uint8Array, clientMid: number) {
+    const run = this.sendQueue.then(() => this.sendNow(payload, clientMid))
+    // 保持队列链不断：无论本次成功或失败，后续发送都能继续
+    this.sendQueue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
+  private async sendNow(payload: Uint8Array, clientMid: number) {
     const client = this.client
     if (!client?.connected || client.disconnecting) {
       this.scheduleReconnect()
