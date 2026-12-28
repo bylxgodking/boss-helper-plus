@@ -10,7 +10,7 @@
 
 ## 项目介绍
 
-Boss 直聘 AI 求职助手：自动筛选岗位、自动打招呼，并通过 AI 自动回复 HR——支持意图识别、自动投递简历、自动接受工作地点与交换微信，多 Agent 并行回复不同 HR，配合实时 Agent 看板查看运行状态。
+Boss 直聘 AI 求职助手：自动筛选岗位、自动打招呼，并通过 AI 自动回复 HR——支持意图识别、自动投递简历、自动接受工作地点与交换微信，配合实时 Agent 看板查看运行状态。
 
 技术栈：WXT + Vue 3 + NuxtUI@4 + TailwindCSS@4，仅在 `zhipin.com` 域名下注入脚本。
 
@@ -33,12 +33,6 @@ AI 对 HR 意图进行分类（`reply` / `send_resume` / `skip` / `need_human`�
 自动同意 HR 发来的 BOSS 系统卡片，包括**接受工作地点**、**交换联系方式**、**交换微信**、请求简历等，并支持补扫历史卡片。
 
 ![简历投递与自动同意系统卡片配置](docs/img/01c69e43f711bfd105befa90def4ea4a.png)
-
-### 多 Agent 同时回复 HR
-
-回复侧 Agent 池支持 1-8 个并行 worker，同时处理不同 HR 的会话；右下角实时状态栏展示当前正在回复的 HR 与进度。
-
-![BOSS 页面与自动回复状态栏](docs/img/bffa6b7d63ccc74db4e67303c869b3a1.png)
 
 ### Agent 实时看板
 
