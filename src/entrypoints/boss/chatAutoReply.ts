@@ -5,6 +5,13 @@ import { delay } from '@/utils'
 import { parseGptJson } from '@/utils/ai'
 
 import {
+  agentBoardDumpDiagnostics,
+  agentBoardSetAgent,
+  agentBoardSetSystem,
+  agentBoardTouch,
+} from './agentBoard'
+import type { AgentStage, AgentStatus } from './agentBoard'
+import {
   autoReplyStats,
   clearNeedHumanAttention,
   mountAutoReplyLogPanel,
@@ -16,16 +23,10 @@ import {
   setAutoReplyStats,
   setContactResolver,
 } from './autoReplyLog'
-import {
-  agentBoardDumpDiagnostics,
-  agentBoardSetAgent,
-  agentBoardSetSystem,
-  agentBoardTouch,
-} from './agentBoard'
-import type { AgentStage, AgentStatus } from './agentBoard'
 import type { GeekChatClientManager } from './chat'
 import type { BossHelperCtx } from './index'
 import {
+  acceptContactExchange,
   acceptResumeRequest,
   getBossData,
   getChatHistory,
@@ -35,7 +36,7 @@ import {
   getJobDetail,
   sendResumeToBoss,
 } from './requests'
-import type { BossGeekFriend } from './requests'
+import type { BossGeekFriend, ContactExchangeType } from './requests'
 
 const PROCESSED_MIDS_KEY = 'local:ai-reply-mids-v2'
 const RUNNING_KEY = 'local:auto-reply-running'
@@ -146,6 +147,26 @@ function isResumeRequest(msg: IncomingMsg): boolean {
       msg.text.includes('附件简历，您是否同意') ||
       msg.text.includes('发送一份简历'))
   )
+}
+
+/** HR 发起「交换联系方式 / 交换微信」系统卡片时，返回对应的 exchange/accept type；否则 null */
+function contactExchangeType(msg: IncomingMsg): ContactExchangeType | null {
+  if (msg.bodyType !== 7 || !msg.text) return null
+  if (msg.text.includes('交换微信') || msg.text.includes('微信号')) return 2
+  if (
+    msg.text.includes('交换联系方式') ||
+    msg.text.includes('电话号码，您是否同意') ||
+    msg.text.includes('手机号，您是否同意') ||
+    msg.text.includes('联系方式，您是否同意')
+  ) {
+    return 1
+  }
+  return null
+}
+
+/** 是否 HR 发起交换联系方式/交换微信的系统卡片 */
+function isContactExchangeRequest(msg: IncomingMsg): boolean {
+  return contactExchangeType(msg) !== null
 }
 
 /** 仅处理人工文本消息；过滤系统通知、交换卡片、约面卡片等 */
@@ -491,12 +512,14 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   /** 从 BOSS 页面读取真实未读数：左侧「未读(N)」标签 + 会话列表红点徽标，取较大者 */
   function collectPageUnreadTotal(): number {
     let labelTotal = 0
-    document.querySelectorAll('.label-list li .label-name, .label-list .label-name').forEach((el) => {
-      const txt = (el.textContent || '').trim()
-      if (!txt.startsWith('未读')) return
-      const m = txt.match(/(\d+)/)
-      if (m?.[1]) labelTotal = Math.max(labelTotal, parseInt(m[1], 10) || 0)
-    })
+    document
+      .querySelectorAll('.label-list li .label-name, .label-list .label-name')
+      .forEach((el) => {
+        const txt = (el.textContent || '').trim()
+        if (!txt.startsWith('未读')) return
+        const m = txt.match(/(\d+)/)
+        if (m?.[1]) labelTotal = Math.max(labelTotal, parseInt(m[1], 10) || 0)
+      })
     let badgeTotal = 0
     document
       .querySelectorAll('.user-list-content .friend-content, .user-list .friend-content')
@@ -892,12 +915,17 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         const m = geek.msgBuilder.createTextMessage(stanza, { text })
         const sendStart = Date.now()
         await geek.send(geek.msgBuilder.encode(m), stanza.clientMid)
-        pushAutoReplyLog('info', 'reply', `MQTT 发送回执已确认（连接 ${connectMs}ms / 回执 ${Date.now() - sendStart}ms）`, {
-          uid,
-          connectMs,
-          ackMs: Date.now() - sendStart,
-          clientMid: stanza.clientMid,
-        })
+        pushAutoReplyLog(
+          'info',
+          'reply',
+          `MQTT 发送回执已确认（连接 ${connectMs}ms / 回执 ${Date.now() - sendStart}ms）`,
+          {
+            uid,
+            connectMs,
+            ackMs: Date.now() - sendStart,
+            clientMid: stanza.clientMid,
+          },
+        )
       })(),
       SEND_TEXT_TIMEOUT_MS,
       '单条消息发送',
@@ -1022,6 +1050,37 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         } catch (e) {
           pushAutoReplyLog('error', 'resume', '自动发送简历失败', {
             mid: resumeMsg.mid,
+            error: String(e),
+          })
+        }
+      }
+    }
+
+    // 1.5) HR 发起「交换联系方式 / 交换微信」卡片：直接同意，无需配置
+    const contactMsg = msgs.find(isContactExchangeRequest)
+    if (contactMsg) {
+      const exchangeType = contactExchangeType(contactMsg)!
+      const contactLabel = exchangeType === 2 ? '交换微信' : '交换联系方式'
+      if (!securityId) {
+        pushAutoReplyLog('warn', 'contact', `HR 发起${contactLabel}，但缺少 securityId，跳过`, {
+          mid: contactMsg.mid,
+          uid,
+          exchangeType,
+        })
+      } else {
+        try {
+          await acceptContactExchange({ securityId, mid: contactMsg.mid, type: exchangeType })
+          pushAutoReplyLog('info', 'contact', `已同意${contactLabel}`, {
+            mid: contactMsg.mid,
+            exchangeType,
+            company: friend?.brandName,
+            hrName: friend?.name,
+            jobTitle: jobInfoByUid.get(uid)?.title,
+          })
+        } catch (e) {
+          pushAutoReplyLog('error', 'contact', `同意${contactLabel}失败`, {
+            mid: contactMsg.mid,
+            exchangeType,
             error: String(e),
           })
         }
@@ -1299,13 +1358,18 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         hrMessage,
         reason: why,
       })
-      pushAutoReplyLog('warn', 'need_human', `已跳过该会话并提醒用户介入（AI 继续处理其他消息）：${why}`, {
-        uid,
-        mids,
-        reason,
-        action: aiAction,
-        raw: aiRaw,
-      })
+      pushAutoReplyLog(
+        'warn',
+        'need_human',
+        `已跳过该会话并提醒用户介入（AI 继续处理其他消息）：${why}`,
+        {
+          uid,
+          mids,
+          reason,
+          action: aiAction,
+          raw: aiRaw,
+        },
+      )
       boardAgent(uid, 'done', 'need_human', '需人工介入', why)
       // 仅跳过本轮，不暂停/停止队列；标记已处理避免重复提醒，后续新消息仍会正常进入队列
       return true
@@ -1405,12 +1469,17 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       // 每发一条都刷新阶段心跳，避免多条回复/重连累计耗时被看门狗误判为卡死
       setTaskStage('send')
       agentBoardTouch(uid)
-      pushAutoReplyLog('info', 'reply', `正在发送第 ${idx + 1}/${replies.length} 条回复：${reply}`, {
-        uid,
-        index: idx + 1,
-        total: replies.length,
-        mids,
-      })
+      pushAutoReplyLog(
+        'info',
+        'reply',
+        `正在发送第 ${idx + 1}/${replies.length} 条回复：${reply}`,
+        {
+          uid,
+          index: idx + 1,
+          total: replies.length,
+          mids,
+        },
+      )
       try {
         await sendText(uid, friend?.encryptBossId || '', reply)
         sent++
@@ -1637,9 +1706,9 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
   async function scanBacklogInner(): Promise<number> {
     const selfUid = getSelfUid(geek)
     const conf = ctx.conf.formData
+    // 即使 AI 回复和自动发简历都关闭，只要自动回复在运行，仍需处理「交换联系方式」卡片
     if (!conf.aiReply.enable && !conf.resume.enable) {
-      pushAutoReplyLog('warn', 'batch', '自动回复与自动发简历均未启用，跳过扫描')
-      return 0
+      pushAutoReplyLog('info', 'batch', '自动回复与自动发简历均未启用，仅扫描交换联系方式卡片')
     }
     let friendIds: number[]
     try {
@@ -1807,7 +1876,11 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
             .filter((m) => m?.received !== false)
             .map(toIncomingMsg)
             .filter((m): m is IncomingMsg => m !== null)
-            .filter((m) => m.fromUid !== selfUid && (isPlainText(m) || isResumeRequest(m)))
+            .filter(
+              (m) =>
+                m.fromUid !== selfUid &&
+                (isPlainText(m) || isResumeRequest(m) || isContactExchangeRequest(m)),
+            )
             .filter((m) => !processed.has(m.mid) && !seenMids.has(m.mid))
             .slice(-MAX_MSGS_PER_TURN)
           if (!unreplied.length) {

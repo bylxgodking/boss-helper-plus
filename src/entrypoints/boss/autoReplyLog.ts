@@ -18,6 +18,7 @@ export type AutoReplyLogAction =
   | 'received'
   | 'skip'
   | 'resume'
+  | 'contact'
   | 'reply'
   | 'batch'
   | 'error'
@@ -64,6 +65,7 @@ const ACTION_LABEL: Record<AutoReplyLogAction, string> = {
   received: '收到消息',
   skip: '跳过',
   resume: '发简历',
+  contact: '交换联系方式',
   reply: '回复',
   batch: '批次',
   error: '错误',
@@ -100,6 +102,7 @@ const DETAIL_KEY_LABEL: Record<string, string> = {
   resumeName: '简历',
   resumeEnable: '自动发简历',
   securityId: '安全凭证',
+  exchangeType: '交换类型',
   error: '错误',
   apiError: '接口错误',
   pending: '积压数',

@@ -461,6 +461,58 @@ export async function acceptResumeRequest(data: {
   if (res.code !== 0) throw new Error(`发送简历失败:${res.message ?? res.code}`)
 }
 
+/** exchange/accept 的 type：1=交换联系方式（电话），2=交换微信，4=同意附件简历 */
+export type ContactExchangeType = 1 | 2
+
+/**
+ * 同意 HR 发起的「交换联系方式 / 交换微信」系统卡片（body.type===7）。
+ * 1) POST exchange/testAccept 前置探测（mid&type=1|2&securityId）
+ * 2) POST exchange/accept 同意（securityId&type=1|2&mid&scene=&friendSource=0）
+ * 与 type=4 简历同意共用请求头，同意后由 BOSS 平台自动交换联系方式。
+ */
+export async function acceptContactExchange(data: {
+  securityId: string
+  mid: string
+  type: ContactExchangeType
+}): Promise<void> {
+  const token = window?.Cookie.get('bst')
+  if (!token) throw new Error('没有获取到token，无法同意交换联系方式')
+  const common = {
+    method: 'POST' as const,
+    headers: resumeExchangeHeaders(token),
+    credentials: 'include' as const,
+    signal: AbortSignal.timeout(10_000),
+  }
+
+  // 前置探测：尽力而为，不因探测失败阻断真正同意
+  try {
+    const testBody = new URLSearchParams({
+      mid: data.mid,
+      type: String(data.type),
+      securityId: data.securityId,
+    })
+    await fetch('https://www.zhipin.com/wapi/zpchat/exchange/testAccept', {
+      ...common,
+      body: testBody.toString(),
+    }).then((r) => r.json())
+  } catch (e) {
+    logger.warn('同意交换联系方式前置探测失败，继续尝试同意', e)
+  }
+
+  const body = new URLSearchParams({
+    securityId: data.securityId,
+    type: String(data.type),
+    mid: data.mid,
+    scene: '',
+    friendSource: '0',
+  })
+  const res: { code: number; message?: string } = await fetch(
+    'https://www.zhipin.com/wapi/zpchat/exchange/accept',
+    { ...common, body: body.toString() },
+  ).then((r) => r.json())
+  if (res.code !== 0) throw new Error(`同意交换联系方式失败:${res.message ?? res.code}`)
+}
+
 export interface BossGeekFriend {
   uid: number
   encryptBossId: string
