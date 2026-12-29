@@ -896,10 +896,13 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
       }
     } else if (event === 'close' || event === 'offline') {
       boardSyncSystem({ mqtt: '断开重连中', mqttOk: false })
-      // 同一次断开 close / offline 会先后各触发一次，只按一次计；主动超时重连不计入平台断开阈值
-      const selfInitiated = /主动断开重连|等待业务回执超时/.test(reason)
+      // 只有真正的异常断开（如 1006 网络中断 / 1008 策略违规 / MQTT 错误）才计入风控阈值：
+      // - 主动超时重连、等待业务回执超时：本插件自己发起的断开
+      // - WebSocket 正常关闭（Bye，code 1000）：服务端优雅关闭，属正常轮换/去重，重连即可，不是风控
+      // 同一次断开 close / offline 会先后各触发一次，3s 内合并只按一次计
+      const benign = /主动断开重连|等待业务回执超时|WebSocket 正常关闭/.test(reason)
       const sameDrop = lastMqttDisconnectCountAt > 0 && now - lastMqttDisconnectCountAt < 3000
-      if (!selfInitiated && !sameDrop) {
+      if (!benign && !sameDrop) {
         lastMqttDisconnectCountAt = now
         if (mqttDisconnectWindowStart && now - mqttDisconnectWindowStart > 60_000) {
           mqttDisconnectCount = 0
@@ -909,7 +912,7 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
         }
         mqttDisconnectCount++
       }
-      if (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000) {
+      if (!benign && (!lastMqttDisconnectLogAt || now - lastMqttDisconnectLogAt > 60_000)) {
         lastMqttDisconnectLogAt = now
         pushAutoReplyLog(
           'warn',
@@ -918,7 +921,6 @@ export function attachAutoReply(ctx: BossHelperCtx, geek: GeekChatClientManager)
           {
             reason: reason || '未知原因',
             count: mqttDisconnectCount,
-            selfInitiated,
           },
         )
       }
